@@ -13,7 +13,7 @@ x-settings: &settings
   KOMA_PUBLIC_URL: &url ""            # https://koma.example.com
   KOMA_OIDC_ISSUER: ""                # your sign-in provider, https://...
   KOMA_OIDC_CLIENT_ID: ""             # redirect address there: <public url>/api/callback
-  KOMA_OIDC_BUTTON_NAME: "SSO"        # the words on the sign-in button
+  KOMA_OIDC_BUTTON_NAME: "SSO"        # the name on the button: "Login with SSO"
 
   # ---------- when you need them (DOCKER.md, "Settings") ----------
   # sign-in or model service on a private address: "name:443 other:8443"

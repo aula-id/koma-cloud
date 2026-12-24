@@ -15,12 +15,15 @@ Work with an AI model on your source code, in the browser, on your own server.
 
 | Image | What it is |
 |---|---|
-| `ghcr.io/aula-id/koma-server` | the program |
-| `ghcr.io/aula-id/koma-runner` | runs people's code, each job in a sandbox |
+| `ghcr.io/aula-id/koma-cloud` | the program |
+| `ghcr.io/aula-id/koma-code-executor` | runs people's code, each job in a sandbox |
 
-For Linux on x86-64. Each version and its checksums are under Releases.
+For Linux on x86-64. Name the version you want: there is no `latest` tag.
 
 ## Set it up
+
+[docker.yml](docker.yml) shows how the parts run together. It does not start by itself: the setup
+script that makes its secrets, the sandbox profile and the guide come with our delivery.
 
 We deliver Koma Cloud ready to run: the setup for your server, the guide, updates without a stop,
 and help. Write to us at https://koma.run.

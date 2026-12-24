@@ -1,0 +1,376 @@
+# Koma on one Linux server with Docker Compose. DOCKER.md is the guide.
+#
+#   ./koma setup     asks what is empty below, makes the secrets, checks this server
+#   ./koma start     or: docker compose -f docker.yml up -d
+#   ./koma update    after you changed this file: without a stop
+#
+# You change the two blocks at the top. Secrets are files in ./secrets, never values here.
+# A list takes spaces or commas. A misspelled KOMA_ name stops the start and is named.
+name: koma
+
+x-settings: &settings
+  # ---------- yours: ./koma setup asks for what is empty ----------
+  KOMA_PUBLIC_URL: &url ""            # https://koma.example.com
+  KOMA_OIDC_ISSUER: ""                # your sign-in provider, https://...
+  KOMA_OIDC_CLIENT_ID: ""             # redirect address there: <public url>/api/callback
+  KOMA_OIDC_BUTTON_NAME: "SSO"        # the words on the sign-in button
+
+  # ---------- when you need them (DOCKER.md, "Settings") ----------
+  # sign-in or model service on a private address: "name:443 other:8443"
+  KOMA_PRIVATE_HOSTS: ""
+  # The sign-in brings each person's model address and key (the sign-in specification). Only
+  # if your provider uses other field names:
+  # KOMA_MODEL_ADDRESS_FIELD: "koma_model_address"
+  # KOMA_MODEL_KEY_FIELD: "koma_model_key"
+  # KOMA_MODELS_FIELD: "koma_models"          # named here, the list is a must: none sent, none allowed
+  # KOMA_ORGS_ENDPOINT: "https://..."         # organisations that pay for their own use
+  # KOMA_LINK_HELP: "https://..."             # also KOMA_LINK_TOP_UP, _TERMS, _PRIVACY
+  # KOMA_STORAGE_PER_PERSON_MB: "2048"
+  # KOMA_LIMIT_SIGN_INS_PER_MINUTE: "60"      # per address: raise it for an office behind one
+  # KOMA_WORKER_CONCURRENCY: "4"              # chats answered at once
+  # KOMA_ADVISORY_URL: "https://api.osv.dev"  # find known problems in packages
+  # KOMA_LIVE_ENABLED: "true"                 # checks of websites; also set the next line
+  # KOMA_LIVE_ABOUT_URL: "https://..."        # your page that says who is knocking
+  # KOMA_METRICS: "0.0.0.0:9100"              # numbers for monitoring; open the ports below
+
+  # ---------- as delivered ----------
+  KOMA_TRUSTED_PROXIES: 172.31.250.2  # the front proxy below
+  KOMA_DRAIN_SECONDS: "300"           # running work at an update; below `stop_grace_period`
+  KOMA_MAIN_KEYS_FILE: /run/secrets/main_keys
+
+# RUNNING CODE is on: koma runs a script, a test or a build in a sandbox of the service `runner`
+# below. To change its limits, take a # away. Each job: up to 4 GB of memory and 2 CPUs.
+x-code: &code                         # for `web` and `work`
+  KOMA_RUNNER_URL: https://runner:7443
+  KOMA_RUNNER_CERTIFICATE_FILE: /run/secrets/runner_certificate
+  # KOMA_RUNNER_SECONDS: "600"        # the longest one run may take
+  # KOMA_RUNNER_MINUTES_PER_DAY: "60" # per person
+
+x-runner: &runner                     # for `runner`
+  KOMA_RUNNER_CERTIFICATE_FILE: /run/secrets/runner_certificate
+  KOMA_RUNNER_KEY_FILE: /run/secrets/runner_key
+  KOMA_RUNNER_SECRET_FILE: /run/secrets/runner_secret
+  # KOMA_RUNNER_JOBS: "2"             # at once; else 1 to 4 by the server's memory
+  # KOMA_RUNNER_MEMORY_MB: "4096"     # per job
+  # KOMA_RUNNER_DISK_MB: "2048"       # per job, for its copy of the project
+  # KOMA_RUNNER_REGISTRIES: "registry.npmjs.org pypi.org ..."   # instead of the usual ones
+  # KOMA_RUNNER_TOOLS: "registry.your.company/koma-sandbox:1"   # the tools jobs find, instead
+  #                                     of the public x86-64 image
+
+# HOW PEOPLE REACH KOMA: under `front:` below, one word chooses *https or *own-proxy.
+x-https: &https
+  # Koma gets and renews its own certificate. The name must point at this server, and the
+  # internet must reach ports 80 and 443. Docker opens them past ufw.
+  ports: ["80:80", "443:443"]
+  environment:
+    KOMA_SITE: *url
+    # your sign-in program, if it answers at <public url>/oidc/...: "10.0.0.5:8080"
+    KOMA_OIDC_UPSTREAM: ""
+x-own-proxy: &own-proxy
+  # Plain HTTP for your own TLS proxy. Never every address: this machine only, or one
+  # private address. Docker opens a published port past ufw.
+  ports: ["127.0.0.1:5250:8080"]
+  environment:
+    KOMA_SITE: "http://:8080"
+    # where your proxy's connections come from; 172.31.248.1 is a proxy on this machine
+    KOMA_PROXY: "172.31.248.1"
+
+# ================================ nothing to change below ================================
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+x-part: &part
+  image: ${KOMA_IMAGE:-ghcr.io/aula-id/koma-cloud}:${KOMA_VERSION:?run ./koma setup first}
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # no /dev/shm: nothing at all to write to
+  ipc: none
+  restart: unless-stopped
+  stop_grace_period: 6m
+  volumes: [socket:/run/postgresql:ro]
+  logging: *logging
+
+x-healthy: &healthy
+  interval: 15s
+  timeout: 10s
+  retries: 4
+  start_period: 6m
+  start_interval: 2s
+
+x-front: &front
+  image: &front-image ${KOMA_FRONT_IMAGE:-caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [NET_BIND_SERVICE]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logging
+  # `./koma update` points it at one web container while two versions run
+  command:
+    - sh
+    - -c
+    - |
+      cat >/tmp/Caddyfile <<'END'
+      {
+        servers {
+          protocols h1 h2
+          trusted_proxies static {$$KOMA_PROXY:127.0.0.1}
+          trusted_proxies_strict
+        }
+      }
+      {$$KOMA_SITE} {
+        import /tmp/oidc*.caddy
+        # for Docker on this server, not for others
+        @internal path /healthz /readyz
+        respond @internal 404
+        reverse_proxy {$$KOMA_UPSTREAM:web:8080} {
+          # one address, found behind trusted proxies only: nobody can write their own
+          header_up X-Forwarded-For {client_ip}
+          # a reload does not cut live connections; the old web part ends them itself
+          stream_close_delay 10m
+          lb_try_duration 10s
+        }
+        handle_errors {
+          respond "Koma is being updated or is not running. Try again in a moment." {err.status_code}
+        }
+      }
+      END
+      if [ -n "$$KOMA_OIDC_UPSTREAM" ]; then
+        cat >/tmp/oidc.caddy <<'END'
+      reverse_proxy /oidc/* {$$KOMA_OIDC_UPSTREAM} {
+        header_up X-Forwarded-For {client_ip}
+      }
+      END
+      fi
+      exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+  volumes: [certificates:/data, front-config:/config]
+  tmpfs: [/tmp]
+  networks:
+    front: {}
+    web: { ipv4_address: 172.31.250.2 }
+  mem_limit: 512m
+  pids_limit: 256
+  healthcheck:
+    <<: *healthy
+    test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:2019/config/"]
+
+services:
+  front:
+    <<: [*front, *https]   # <- *https or *own-proxy
+
+  web:
+    <<: *part
+    command: [web]
+    environment:
+      <<: [*settings, *code]
+      KOMA_DATABASE_WEB_PASSWORD_FILE: /run/secrets/db_web_password
+      KOMA_GIT_PUBLIC_KEYS_FILE: /run/secrets/git_public_keys
+      # an empty file: a public sign-in client, without a secret
+      KOMA_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+    secrets: [main_keys, db_web_password, git_public_keys, oidc_client_secret, runner_certificate]
+    networks: [web]
+    mem_limit: 1g
+    pids_limit: 256
+    # ports: ["127.0.0.1:5255-5256:9100"]    # the numbers, with KOMA_METRICS
+    healthcheck:
+      <<: *healthy
+      test: [CMD, /usr/local/bin/koma-server, health, web]
+    depends_on: &after
+      migrate: { condition: service_completed_successfully }
+
+  work:
+    <<: *part
+    command: [work]
+    environment:
+      <<: [*settings, *code]
+      KOMA_DATABASE_WORK_PASSWORD_FILE: /run/secrets/db_work_password
+      KOMA_RUNNER_SECRET_FILE: /run/secrets/runner_secret
+    secrets: [main_keys, db_work_password, runner_certificate, runner_secret]
+    networks: [work, run]
+    # ports: ["127.0.0.1:5257-5258:9100"]
+    mem_limit: 4g
+    pids_limit: 512
+    healthcheck:
+      <<: *healthy
+      test: [CMD, /usr/local/bin/koma-server, health, work]
+    depends_on: *after
+
+  # Runs people's code, each job in a sandbox of gVisor, which is inside this image: nothing
+  # is installed on the server, no Docker socket. It holds no database address and no key of
+  # Koma's. It downloads the tools jobs find when it first starts, and tests its sandbox after
+  # every change of itself. Stopping it finishes the running jobs first.
+  runner:
+    image: ${KOMA_RUNNER_IMAGE:-ghcr.io/aula-id/koma-code-executor}:${KOMA_VERSION:?run ./koma setup first}
+    pull_policy: never
+    environment: *runner
+    secrets: [runner_certificate, runner_key, runner_secret]
+    volumes: ["runner-data:/var/lib/koma-runner"]
+    # `run`: from `work`. `runner-out`: to the tools and the package registries
+    networks: [run, runner-out]
+    init: true
+    read_only: true
+    tmpfs: [/run, /tmp]
+    cgroup: private
+    # what gVisor needs to make a sandbox; the part that listens has none of it
+    cap_drop: [ALL]
+    cap_add: [SYS_ADMIN, SYS_CHROOT, SETUID, SETGID, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true", "apparmor=unconfined", "seccomp=./seccomp-runner.json"]
+    restart: unless-stopped
+    stop_grace_period: 11m
+    logging: *logging
+    healthcheck:
+      test: [CMD, /usr/local/bin/koma-server, runner, status]
+      interval: 15s
+      start_period: 30m
+      start_interval: 5s
+
+  git:
+    <<: *part
+    command: [git]
+    environment:
+      <<: *settings
+      KOMA_DATABASE_GIT_PASSWORD_FILE: /run/secrets/db_git_password
+      KOMA_GIT_KEYS_FILE: /run/secrets/git_keys
+    secrets: [main_keys, db_git_password, git_keys]
+    networks: [git]
+    # ports: ["127.0.0.1:5259-5260:9100"]
+    mem_limit: 1g
+    pids_limit: 256
+    healthcheck:
+      <<: *healthy
+      test: [CMD, /usr/local/bin/koma-server, health, git]
+    depends_on: *after
+
+  live:
+    <<: *part
+    command: [live]
+    environment:
+      <<: *settings
+      KOMA_DATABASE_LIVE_PASSWORD_FILE: /run/secrets/db_live_password
+    secrets: [main_keys, db_live_password]
+    networks: [live]
+    # ports: ["127.0.0.1:5261-5262:9100"]
+    mem_limit: 512m
+    pids_limit: 256
+    healthcheck:
+      <<: *healthy
+      test: [CMD, /usr/local/bin/koma-server, health, live]
+    depends_on: *after
+
+  # brings the database up to date, then ends; also for the commands about people
+  migrate:
+    <<: *part
+    command: [migrate]
+    restart: "no"
+    network_mode: none
+    environment:
+      <<: *settings
+      KOMA_DATABASE_OWNER_PASSWORD_FILE: /run/secrets/db_owner_password
+      # for `git-keys reseal`
+      KOMA_GIT_KEYS_FILE: /run/secrets/git_keys
+      # not the database's notices about what is already there
+      RUST_LOG: info,sqlx=warn
+    secrets: [main_keys, db_owner_password, git_keys]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    image: ${KOMA_POSTGRES_IMAGE:-postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
+    # on no network at all: the parts reach it through a socket in a shared volume
+    network_mode: none
+    command: [postgres, -c, "listen_addresses="]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+    secrets:
+      - postgres_admin_password
+      - { source: roles_sql, target: /docker-entrypoint-initdb.d/10-roles.sql }
+    volumes:
+      - data:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+      - ./backups:/backups
+    read_only: true
+    tmpfs: [/tmp]
+    shm_size: 256m
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    pids_limit: 512
+    restart: unless-stopped
+    logging: *logging
+    healthcheck:
+      <<: *healthy
+      # process 1 is the server only after the first start has made the roles
+      test: [CMD-SHELL, '[ "$$(cat /proc/1/comm)" = postgres ] && pg_isready -q -h /var/run/postgresql']
+      interval: 5s
+
+  # for ./koma: makes the secrets, and reads or prints what the program carries
+  tool:
+    <<: *part
+    profiles: [tool]
+    network_mode: none
+    restart: "no"
+    volumes: [./secrets:/secrets]
+
+  # for ./koma: gives ./secrets to the user Koma runs as, and tries an address
+  folder:
+    image: *front-image
+    profiles: [tool]
+    entrypoint: [sh, -c]
+    volumes: [./secrets:/secrets]
+    networks: [front]
+
+secrets:
+  main_keys: { file: ./secrets/main_keys }
+  git_keys: { file: ./secrets/git_keys }
+  git_public_keys: { file: ./secrets/git_public_keys }
+  oidc_client_secret: { file: ./secrets/oidc_client_secret }
+  db_owner_password: { file: ./secrets/db_owner_password }
+  db_web_password: { file: ./secrets/db_web_password }
+  db_work_password: { file: ./secrets/db_work_password }
+  db_git_password: { file: ./secrets/db_git_password }
+  db_live_password: { file: ./secrets/db_live_password }
+  postgres_admin_password: { file: ./secrets/postgres_admin_password }
+  roles_sql: { file: ./secrets/roles.sql }
+  runner_certificate: { file: ./secrets/runner_certificate }
+  runner_key: { file: ./secrets/runner_key }
+  runner_secret: { file: ./secrets/runner_secret }
+
+volumes:
+  data:
+  socket:
+  certificates:
+  front-config:
+  runner-data:
+
+# Fixed names and ranges, so that the front proxy and firewall rules can name them.
+networks:
+  # published ports arrive here; its name sorts first, so Docker uses it for them
+  front:
+    driver_opts: { com.docker.network.bridge.name: koma-front }
+    ipam: { config: [{ subnet: 172.31.248.0/24, gateway: 172.31.248.1 }] }
+  web:
+    driver_opts: { com.docker.network.bridge.name: koma-web }
+    ipam: { config: [{ subnet: 172.31.250.0/24, ip_range: 172.31.250.128/25, gateway: 172.31.250.1 }] }
+  work:
+    driver_opts: { com.docker.network.bridge.name: koma-work }
+    ipam: { config: [{ subnet: 172.31.251.0/24, gateway: 172.31.251.1 }] }
+  # between `work` and `runner` only, without a way out
+  run:
+    internal: true
+    driver_opts: { com.docker.network.bridge.name: koma-run }
+    ipam: { config: [{ subnet: 172.31.249.0/24, gateway: 172.31.249.1 }] }
+  runner-out:
+    driver_opts: { com.docker.network.bridge.name: koma-runner }
+    ipam: { config: [{ subnet: 172.31.247.0/24, gateway: 172.31.247.1 }] }
+  git:
+    driver_opts: { com.docker.network.bridge.name: koma-git }
+    ipam: { config: [{ subnet: 172.31.252.0/24, gateway: 172.31.252.1 }] }
+  live:
+    driver_opts: { com.docker.network.bridge.name: koma-live }
+    ipam: { config: [{ subnet: 172.31.253.0/24, gateway: 172.31.253.1 }] }

@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 the makers of Koma (https://koma.run). All rights reserved.
 
-These terms are for the images `koma-server` and `koma-runner` and the files delivered with
+These terms are for the images `koma-cloud` and `koma-code-executor` and the files delivered with
 them ("the program"). The program is free to download. It is not open source. The Koma desktop
 app and command line are another program with a licence of their own (Apache 2.0).
 

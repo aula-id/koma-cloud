@@ -1,0 +1,12 @@
+# made on your server: never commit these
+.env
+.lock/
+.update*
+*.new
+secrets/
+backups/
+images/
+ca-bundle.pem
+koma-authority.yaml
+local.yaml
+koma-secrets.tar.gz

@@ -1,0 +1,1081 @@
+#!/usr/bin/env bash
+# Koma on one server with docker.yml. DOCKER.md is the guide.
+#
+#   ./koma setup [version]     asks what is empty in docker.yml, makes the secrets once
+#   ./koma start               starts everything
+#   ./koma status              what runs, and what is wrong
+#   ./koma logs [part]         the last lines; -f follows them
+#   ./koma update [version]    a new version, or your changes of docker.yml, without a stop
+#   ./koma update <version> --pause   for a release that says it needs a pause
+#   ./koma back                one step back, to the version before
+#   ./koma backup              the database, into ./backups
+#   ./koma restore <dump>      puts a backup in place of the database
+#   ./koma restore --done      removes what a restore kept aside
+#   ./koma secret              types the sign-in client secret again
+#   ./koma authority <pem>     trusts your own certificate authority too
+#   ./koma block <person>      by e-mail, sign-in subject or id; also: unblock
+#
+# Stopping it at any moment is safe: the next command finishes or undoes what was begun.
+set -euo pipefail
+
+PARTS="web work git live"
+# written while something is half done: what the next command has to finish or undo
+STATE=.update
+UNDO=
+# the script says what it does; Compose's own lists of made things only hide questions
+export COMPOSE_PROGRESS=quiet
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'koma: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,19s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+# ---------- Docker ----------
+
+dc() {
+    # COMPOSE_FILE in .env, for files of your own, names them all itself
+    if grep -q '^COMPOSE_FILE=' .env 2>/dev/null; then
+        docker compose "$@"
+    else
+        docker compose -f docker.yml "$@"
+    fi
+}
+
+need_docker() {
+    command -v docker >/dev/null 2>&1 || die "Docker is not installed"
+    docker info >/dev/null 2>&1 ||
+        die "cannot reach Docker: is it running, and may you use it? (run with sudo, or join the group docker)"
+}
+
+env_get() {
+    [ -f .env ] || return 0
+    sed -n "s/^$1=//p" .env | tail -n 1
+}
+
+env_set() {
+    { if [ -f .env ]; then grep -v "^$1=" .env || true; fi; printf '%s=%s\n' "$1" "$2"; } >.env.new
+    mv .env.new .env
+}
+
+version_now() {
+    local version
+    version=$(env_get KOMA_VERSION)
+    [ -n "$version" ] || die "not set up yet: ./koma setup"
+    printf '%s\n' "$version"
+}
+
+repository() {
+    local name=${KOMA_IMAGE:-$(env_get KOMA_IMAGE)}
+    printf '%s\n' "${name:-ghcr.io/aula-id/koma-cloud}"
+}
+
+arch() {
+    case $(uname -m) in
+        aarch64 | arm64) echo arm64 ;;
+        *) echo amd64 ;;
+    esac
+}
+
+# The image of the runner: beside Koma's own, unless named.
+runner_repository() {
+    local name=${KOMA_RUNNER_IMAGE:-$(env_get KOMA_RUNNER_IMAGE)}
+    if [ -z "$name" ]; then
+        name=$(repository)
+        case $name in
+            */koma-cloud) name=${name%koma-cloud}koma-code-executor ;;
+            *) name=ghcr.io/aula-id/koma-code-executor ;;
+        esac
+    fi
+    printf '%s\n' "$name"
+}
+
+# One image of a version: here already, in ./images, or in its registry. $1: the repository,
+# $2: the name of its file in ./images, $3: the version.
+fetch_one() {
+    local image="$1:$3" packed
+    packed="images/$2-$3-$(arch).tar.gz"
+    docker image inspect "$image" >/dev/null 2>&1 && return 0
+    if [ -f "$packed" ]; then
+        say "loading $packed"
+        docker load -q -i "$packed" >/dev/null
+    else
+        case $image in
+            */*) docker pull -q "$image" >/dev/null || die "cannot fetch $image" ;;
+        esac
+    fi
+    # a Koma built by you (Dockerfile.example) runs beside the delivered runner
+    case $2:$3 in
+        koma-code-executor:*-own)
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+                fetch_one "$1" "$2" "${3%-own}"
+                docker tag "$1:${3%-own}" "$image"
+            fi
+            ;;
+    esac
+    docker image inspect "$image" >/dev/null 2>&1 ||
+        die "no image $image here: put $packed beside docker.yml, or: docker load -i <file>"
+}
+
+fetch_images() {
+    local packed name
+    fetch_one "$(repository)" koma-cloud "$1"
+    if has runner; then fetch_one "$(runner_repository)" koma-code-executor "$1"; fi
+    # a folder for a host without internet carries the other two images as well
+    for name in postgres front; do
+        packed="images/koma-$name-$(arch).tar.gz"
+        [ -f "$packed" ] || continue
+        # .env names what the folder carries
+        docker image inspect "$(env_get "KOMA_$(echo "$name" | tr a-z A-Z)_IMAGE")" >/dev/null 2>&1 ||
+            docker load -q -i "$packed" >/dev/null
+    done
+}
+
+# Whether docker.yml has this service.
+has() {
+    grep -q "^  $1:\$" docker.yml
+}
+
+ids() { dc ps -aq "$1"; }
+name_of() { docker inspect -f '{{.Name}}' "$1" | sed 's|^/||'; }
+running() { [ -n "$(dc ps -q --status running "$1" 2>/dev/null)" ]; }
+
+# Waits until a container is healthy; a restart or an end means it never will be.
+healthy() {
+    local state until=$((SECONDS + 420))
+    while [ "$SECONDS" -lt "$until" ]; do
+        state=$(docker inspect -f '{{.State.Status}} {{.RestartCount}} {{.State.Health.Status}}' "$1") || return 1
+        case $state in
+            "running 0 healthy") return 0 ;;
+            "running 0 "*) sleep 2 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+all_healthy() {
+    local part id
+    for part in "$@"; do
+        for id in $(ids "$part"); do
+            healthy "$id" || {
+                docker logs --tail 30 "$id" >&2 || true
+                say "koma: $part did not become ready (its last lines are above)" >&2
+                return 1
+            }
+        done
+    done
+}
+
+# Where the front proxy sends people: one web container, all of them, or nobody.
+front_to() {
+    running front || dc up -d --no-deps front
+    healthy "$(dc ps -q front)" || die "the front proxy does not start: ./koma logs front"
+    dc exec -T -e "KOMA_UPSTREAM=$1" front \
+        caddy reload --config /tmp/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+        die "the front proxy did not take its new setting: ./koma logs front"
+}
+
+# ---------- one command at a time, and none left half done ----------
+
+# shellcheck disable=SC2329 # the trap calls it
+finish() {
+    local status=$?
+    trap '' INT TERM HUP
+    set +e
+    if [ -n "$UNDO" ]; then
+        # its own shell, which stops at the first step that fails: the note of what is half
+        # done then stays for the next command
+        (set -e; "$UNDO")
+        # shellcheck disable=SC2181 # in an "if", "set -e" would not hold inside
+        [ $? -eq 0 ] || say "koma: not everything could be undone yet: ./koma start tries again" >&2
+    fi
+    rm -rf .lock
+    exit "$status"
+}
+
+lock() {
+    [ -w . ] || die "you cannot write in $PWD: run this with sudo"
+    if ! mkdir .lock 2>/dev/null; then
+        local pid
+        pid=$(cat .lock/pid 2>/dev/null || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            die "another ./koma is at work (process $pid)"
+        fi
+        rm -rf .lock
+        mkdir .lock
+    fi
+    echo $$ >.lock/pid
+    trap finish EXIT
+    trap 'exit 1' INT TERM HUP
+}
+
+# ---------- the database ----------
+
+admin_sql() {
+    # shellcheck disable=SC2016 # the password is read inside the container
+    dc exec -T postgres sh -c 'PGPASSWORD=$(cat /run/secrets/postgres_admin_password) exec psql -X -q -At -v ON_ERROR_STOP=1 -h /var/run/postgresql -U postgres "$@"' psql "$@"
+}
+
+database_there() {
+    local count
+    count=$(admin_sql -d postgres -c "SELECT count(*) FROM pg_database WHERE datname = '$1'") ||
+        die "the database does not answer: ./koma logs postgres"
+    [ "$count" = 1 ]
+}
+
+# Runs ops/backup.sh or restore.sh, which the program carries, inside the Postgres container.
+# $1: the version, $2: backup or restore, then its arguments.
+in_postgres() {
+    local version=$1 script=$2
+    shift 2
+    # shellcheck disable=SC2016
+    KOMA_VERSION=$version dc run --rm -T --no-deps tool script "$script" |
+        dc exec -T postgres sh -c 'cat >/tmp/koma.sh && PGHOST=/var/run/postgresql PGUSER=postgres PGPASSWORD=$(cat /run/secrets/postgres_admin_password) exec sh /tmp/koma.sh "$@"' koma.sh "$@"
+}
+
+take_backup() {
+    running postgres || die "the database is not running: ./koma start"
+    mkdir -p backups
+    in_postgres "$(version_now)" backup /backups >/dev/null
+}
+
+newest() {
+    local file last=
+    for file in backups/koma-*."$1"; do
+        [ -e "$file" ] && last=$file
+    done
+    printf '%s\n' "$last"
+}
+
+# ---------- finishing and undoing what was begun ----------
+
+# The new web part is ready and written down: people go there, the old parts finish and end.
+finish_switch() {
+    local version previous old new="" id olds="" there=""
+    read -r _ version previous olds <"$STATE"
+    env_set KOMA_VERSION "$version"
+    if [ "$version" != "$previous" ]; then env_set KOMA_PREVIOUS "$previous"; fi
+    for id in $(ids web); do
+        case " $olds " in *" $(docker inspect -f '{{.Id}}' "$id") "*) ;; *) new=$id ;; esac
+    done
+    if [ -z "$new" ]; then
+        # removed since: they are made again, from the version written down above
+        # shellcheck disable=SC2086
+        dc up -d --no-deps $PARTS
+        front_to web:8080
+        rm -f "$STATE"
+        return
+    fi
+    front_to "$(name_of "$new"):8080"
+    for old in $olds; do
+        if docker inspect "$old" >/dev/null 2>&1; then there="$there $old"; fi
+    done
+    if [ -n "$there" ]; then
+        say "the old version finishes its running work, up to KOMA_DRAIN_SECONDS"
+        # shellcheck disable=SC2086
+        docker stop $there >/dev/null
+        # shellcheck disable=SC2086
+        docker rm $there >/dev/null
+    fi
+    front_to web:8080
+    rm -f "$STATE"
+}
+
+# Not switched: of each part the oldest container stays, which is the version that ran before.
+remove_new() {
+    local part id extra
+    for part in $PARTS; do
+        # shellcheck disable=SC2046
+        extra=$(
+            set -- $(ids "$part")
+            [ $# -gt 1 ] || exit 0
+            docker inspect -f '{{.Created}} {{.Id}}' "$@" | sort | sed '1d;s/.* //'
+        )
+        for id in $extra; do docker rm -f "$id" >/dev/null; done
+    done
+    if running front; then front_to web:8080; fi
+}
+
+# A release with a pause did not come up: the database as it was before, and the old version.
+undo_pause() {
+    local version previous copy
+    read -r _ version previous copy <"$STATE"
+    say "going back to $previous, with the database as it was before the update"
+    # shellcheck disable=SC2086
+    dc stop $PARTS
+    if database_there "$copy"; then
+        admin_sql -d postgres <<SQL
+DROP DATABASE IF EXISTS koma WITH (FORCE);
+ALTER DATABASE $copy RENAME TO koma;
+SQL
+    fi
+    env_set KOMA_VERSION "$previous"
+    # shellcheck disable=SC2086
+    KOMA_VERSION=$previous dc up -d --no-deps $PARTS
+    front_to web:8080
+    rm -f "$STATE"
+    # shellcheck disable=SC2086
+    all_healthy $PARTS || say "koma: $previous does not become ready either: ./koma logs" >&2
+}
+
+undo_restore() {
+    local kept
+    read -r _ kept <"$STATE"
+    if database_there "$kept"; then
+        say "putting the database back as it was"
+        admin_sql -d postgres <<SQL
+DROP DATABASE IF EXISTS koma WITH (FORCE);
+ALTER DATABASE $kept RENAME TO koma;
+SQL
+    fi
+    # shellcheck disable=SC2086
+    dc up -d --no-deps $PARTS
+    front_to web:8080
+    rm -f "$STATE"
+}
+
+# The runner is the last step of an update and has no note of its own: its image says.
+# A recreate that was cut off leaves two containers: that is behind too.
+runner_behind() {
+    local id
+    has runner && running runner || return 1
+    [ "$(ids runner | grep -c .)" -eq 1 ] || return 0
+    id=$(ids runner)
+    [ "$(docker inspect -f '{{.Config.Image}}' "$id")" != "$(runner_repository):$(version_now)" ]
+}
+
+# Whatever an interrupted command left behind.
+repair() {
+    local kind="" part
+    if [ -f "$STATE" ]; then
+        running postgres || dc up -d --no-deps postgres
+        read -r kind _ <"$STATE"
+    fi
+    case $kind in
+        switch) say "finishing an update that was interrupted"; finish_switch ;;
+        pause) say "an update with a pause was interrupted"; undo_pause ;;
+        restore) say "a restore was interrupted"; undo_restore ;;
+        "")
+            for part in $PARTS; do
+                if [ "$(ids "$part" | grep -c .)" -gt 1 ]; then
+                    say "removing what an interrupted update left"
+                    remove_new
+                    break
+                fi
+            done
+            ;;
+        *) die "$STATE is not one of mine: remove it" ;;
+    esac
+    if runner_behind; then
+        say "finishing the update of the runner"
+        update_others "$(version_now)"
+    fi
+}
+
+# ---------- settings in docker.yml ----------
+
+setting_get() {
+    sed -n -e "s/^ *$1: *\\(&[a-z-]* *\\)\\{0,1\\}\"\\([^\"]*\\)\".*/\\2/p" \
+        -e "s/^ *$1: *\\(&[a-z-]* *\\)\\{0,1\\}\\([^\"&# ][^# ]*\\).*/\\2/p" docker.yml |
+        head -n 1 | sed 's/\$\$/$/g'
+}
+
+# Replaces the value on the line of a setting; the anchor and the comment stay.
+setting_set() {
+    case $2 in
+        *'"'* | *\\*) die "$1: no quotes or backslashes, please" ;;
+    esac
+    grep -q "^ *$1:" docker.yml || die "docker.yml has no line for $1"
+    # a "$" is Compose's own sign
+    VALUE=$(printf '%s' "$2" | sed 's/\$/$$/g') NAME=$1 awk '
+        !done && $0 ~ "^ *" ENVIRON["NAME"] ":" {
+            indent = $0; sub(/[^ ].*/, "", indent)
+            rest = substr($0, length(indent) + length(ENVIRON["NAME"]) + 2)
+            anchor = ""; if (match(rest, /^ *&[a-z-]+/)) anchor = substr(rest, RSTART, RLENGTH)
+            rest = substr(rest, length(anchor) + 1)
+            sub(/^ *("[^"]*"|[^ #]*)/, "", rest)
+            print indent ENVIRON["NAME"] ":" anchor " \"" ENVIRON["VALUE"] "\"" rest
+            done = 1; next
+        }
+        { print }
+    ' docker.yml >docker.yml.new
+    cat docker.yml.new >docker.yml
+    rm docker.yml.new
+}
+
+# Sets a value that is empty, by asking. $1 name, $2 the question, $3 the value offered.
+ask() {
+    local answer
+    [ -t 0 ] || die "fill in $1 in docker.yml (nobody to ask here)"
+    printf '%s%s: ' "$2" "${3:+ [$3]}"
+    read -r answer || die "nothing was typed"
+    answer=${answer:-${3:-}}
+    [ -n "$answer" ] || die "$1 is needed"
+    setting_set "$1" "$answer"
+}
+
+reach() {
+    sed -n 's/^ *<<: \[\*front, \*\([a-z-]*\)\].*/\1/p' docker.yml
+}
+
+listen_line() {
+    sed -n 's/^ *ports: \["\([0-9.]*\):\([0-9]*\):8080"\].*/\1 \2/p' docker.yml
+}
+
+private_address() {
+    case $1 in
+        10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 0 ;;
+        100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ask_reach() {
+    local answer address port
+    say "How do people reach Koma?"
+    say "  1) Koma gets its own HTTPS certificate (ports 80 and 443 open to the internet)"
+    say "  2) behind your own proxy, which does HTTPS"
+    printf 'Which [1]: '
+    read -r answer || die "nothing was typed"
+    case ${answer:-1} in
+        1) sed 's/^\( *<<: \[\*front, \)\*own-proxy\]/\1*https]/' docker.yml >docker.yml.new ;;
+        2) sed 's/^\( *<<: \[\*front, \)\*https\]/\1*own-proxy]/' docker.yml >docker.yml.new ;;
+        *) die "1 or 2" ;;
+    esac
+    cat docker.yml.new >docker.yml
+    rm docker.yml.new
+    [ "$(reach)" = own-proxy ] || return 0
+    printf 'Address Koma listens on; 127.0.0.1 if your proxy runs on this server [127.0.0.1]: '
+    read -r address || die "nothing was typed"
+    address=${address:-127.0.0.1}
+    printf 'Port [5250]: '
+    read -r port || die "nothing was typed"
+    port=${port:-5250}
+    case "$address:$port" in
+        *[!0-9.:]*) die "that is no address and port" ;;
+    esac
+    sed "s/^\\( *ports: \\[\"\\)[0-9.]*:[0-9]*:8080\"\\]/\\1$address:$port:8080\"]/" docker.yml >docker.yml.new
+    cat docker.yml.new >docker.yml
+    rm docker.yml.new
+    if [ "$address" != 127.0.0.1 ]; then
+        ask_proxy
+    else
+        setting_set KOMA_PROXY 172.31.248.1
+    fi
+}
+
+ask_proxy() {
+    local proxy
+    printf 'Address of your proxy, as it reaches this server: '
+    read -r proxy || die "nothing was typed"
+    case $proxy in
+        "" | *[!0-9./]*) die "that is no address" ;;
+    esac
+    setting_set KOMA_PROXY "$proxy"
+}
+
+# ---------- checks of the server, in plain words ----------
+
+host_of() {
+    local rest=${1#*://}
+    rest=${rest%%/*}
+    printf '%s\n' "${rest%:*}"
+}
+
+addresses_of() {
+    getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u
+}
+
+listening() {
+    command -v ss >/dev/null 2>&1 && [ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]
+}
+
+check_server() {
+    local docker_version compose_version free memory
+    docker_version=$(docker version -f '{{.Server.Version}}')
+    [ "${docker_version%%.*}" -ge 28 ] ||
+        die "Docker $docker_version is too old: 28 or newer is needed (older ones open ports to the whole network)"
+    compose_version=$(docker compose version --short) || die "Docker Compose is missing"
+    compose_version=${compose_version#v}
+    case $compose_version in
+        0.* | 1.* | 2.[0-9].* | 2.1[0-9].* | 2.2[0-3].*) die "Docker Compose $compose_version is too old: 2.24 or newer is needed" ;;
+    esac
+    free=$(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }')
+    [ "$free" -ge 8 ] || die "only $free GB of disk are free here: Koma needs at least 8, better 50"
+    [ "$free" -ge 30 ] || say "note: $free GB of disk are free; plan for 50, plus 2 per person who fills their storage"
+    if [ -r /proc/meminfo ]; then
+        memory=$(awk '/^MemTotal:/ { print int($2 / 1000000) }' /proc/meminfo)
+        [ "$memory" -ge 15 ] || say "note: this server has $memory GB of memory; 16 are advised, so that people's code runs beside Koma"
+    fi
+}
+
+check_network() {
+    local url host here there address port
+    url=$(setting_get KOMA_PUBLIC_URL)
+    case $url in
+        https://*) ;;
+        *) die "KOMA_PUBLIC_URL must begin with https://" ;;
+    esac
+    host=$(host_of "$url")
+    if command -v getent >/dev/null 2>&1; then
+        there=$(addresses_of "$host")
+        [ -n "$there" ] || die "the name $host is not known to DNS yet: make its record point at this server"
+    fi
+    case $(reach) in
+        https)
+            case ${url#https://} in
+                *:* | [0-9]*.[0-9]*.[0-9]*.[0-9]*) die "for its own certificate KOMA_PUBLIC_URL must be a name without a port" ;;
+            esac
+            here=$(hostname -I 2>/dev/null || true)
+            if [ -n "$here" ] && [ -n "${there:-}" ]; then
+                local found=""
+                for address in $there; do
+                    case " $here " in *" $address "*) found=1 ;; esac
+                done
+                [ -n "$found" ] ||
+                    say "note: $host points at ${there//$'\n'/ }, not at an address of this server: that works only if ports 80 and 443 there lead here"
+            fi
+            if ! running front; then
+                for port in 80 443; do
+                    ! listening "$port" || die "port $port is taken by another program on this server: stop it, or choose 'behind your own proxy'"
+                done
+            fi
+            ;;
+        own-proxy)
+            read -r address port <<<"$(listen_line)"
+            [ -n "${port:-}" ] || die "under x-own-proxy in docker.yml the ports line must be like [\"127.0.0.1:5250:8080\"]"
+            if [ "$address" != 127.0.0.1 ]; then
+                private_address "$address" ||
+                    die "Koma must not listen on $address: 127.0.0.1 or one private address (a published port is open past ufw)"
+                [ "$(setting_get KOMA_PROXY)" != 172.31.248.1 ] ||
+                    die "set KOMA_PROXY under x-own-proxy to the address of your proxy"
+            fi
+            if ! running front; then
+                ! listening "$port" || die "port $port is taken by another program on this server: choose another"
+            fi
+            ;;
+        *) die "in docker.yml, the line under 'front:' must name *https or *own-proxy" ;;
+    esac
+}
+
+# A sign-in service on a private address is refused unless it is listed.
+check_private() {
+    local url host port address answer
+    command -v getent >/dev/null 2>&1 || return 0
+    url=$(setting_get KOMA_OIDC_ISSUER)
+    host=$(host_of "$url")
+    port=${url#*://}
+    port=${port%%/*}
+    case $port in *:*) port=${port##*:} ;; *) port=443 ;; esac
+    for address in $(addresses_of "$host"); do
+        private_address "$address" || continue
+        case " $(setting_get KOMA_PRIVATE_HOSTS) " in *"$host:"*) return 0 ;; esac
+        say "note: your sign-in provider $host is on a private address ($address)."
+        [ -t 0 ] || { say "      add it to KOMA_PRIVATE_HOSTS as $host:$port"; return 0; }
+        printf 'Allow Koma to call it there? [Y/n]: '
+        read -r answer || answer=n
+        case ${answer:-y} in
+            [Yy]*) add_private "$host:$port" ;;
+        esac
+        # a company's model service is mostly on the same network, and nothing else says where
+        printf 'Your model service, if it is on a private address too (name:port, else empty): '
+        read -r answer || answer=
+        case $answer in
+            "") ;;
+            *[!A-Za-z0-9.:_-]*) say "note: that is no name:port; add it to KOMA_PRIVATE_HOSTS" ;;
+            *:*) add_private "$answer" ;;
+            *) add_private "$answer:443" ;;
+        esac
+        return 0
+    done
+}
+
+add_private() {
+    local listed
+    listed=$(setting_get KOMA_PRIVATE_HOSTS)
+    case " $listed " in *" $1 "*) return 0 ;; esac
+    setting_set KOMA_PRIVATE_HOSTS "${listed:+$listed }$1"
+}
+
+check_settings() {
+    local part
+    for part in $PARTS; do
+        check_one "$1" "$part" check-config "$part"
+    done
+    if has runner; then check_one "$1" runner runner check-config; fi
+}
+
+check_one() {
+    local version=$1 said
+    shift
+    if said=$(KOMA_VERSION=$version dc run --rm -T --no-deps "$@" 2>&1); then return 0; fi
+    printf '%s\n' "$said" >&2
+    case $said in
+        *[Cc]lient[Ss]ecret* | *CLIENT_SECRET*) say "koma: the client secret again: ./koma secret" >&2 ;;
+    esac
+    die "$version does not take a setting of docker.yml or a secret (above); nothing was changed"
+}
+
+# ---------- commands ----------
+
+# Asks for the client secret and writes it where only Koma reads it.
+write_client_secret() {
+    local secret=""
+    if [ -t 0 ]; then
+        printf 'Client secret of your sign-in client (not shown; empty for a public client): '
+        read -rs secret || die "nothing was typed"
+        echo
+    else
+        IFS= read -r secret || die "give the client secret on standard input (an empty line for a public client)"
+    fi
+    # on standard input, so that it is in no process list and no environment
+    printf '%s' "$secret" | dc run --rm -T --no-deps folder \
+        'umask 277 && cat >/secrets/.new && chown 65532:65532 /secrets/.new && mv -f /secrets/.new /secrets/oidc_client_secret'
+}
+
+# A new client secret, or the right one after a mistake.
+new_client_secret() {
+    need_docker
+    lock
+    version_now >/dev/null
+    write_client_secret
+    say "written. If Koma runs: ./koma update"
+}
+
+# Your own certificate authority: the public ones and yours in one file, given to every
+# service that calls out, by a file of its own for Compose.
+authority() {
+    local part files
+    need_docker
+    lock
+    version_now >/dev/null
+    [ -f "$1" ] && grep -q 'BEGIN CERTIFICATE' "$1" || die "$1 is no certificate in PEM form"
+    fetch_images "$(version_now)"
+    { dc run --rm -T --no-deps folder 'cat /etc/ssl/certs/ca-certificates.crt' && cat "$1"; } >ca-bundle.pem.new ||
+        die "the public authorities cannot be read"
+    chmod 644 ca-bundle.pem.new
+    mv ca-bundle.pem.new ca-bundle.pem
+    {
+        say "# made by ./koma authority"
+        say "x-ca: &ca"
+        say "  environment: { SSL_CERT_FILE: /run/koma/ca.pem }"
+        say '  volumes: ["./ca-bundle.pem:/run/koma/ca.pem:ro"]'
+        say "services:"
+        for part in $PARTS runner folder; do
+            if has "$part"; then say "  $part: *ca"; fi
+        done
+    } >koma-authority.yaml
+    files=$(env_get COMPOSE_FILE)
+    case ":$files:" in
+        *:koma-authority.yaml:*) ;;
+        *) env_set COMPOSE_FILE "${files:-docker.yml}:koma-authority.yaml" ;;
+    esac
+    say "Koma trusts it from its next start. If Koma runs: ./koma update"
+}
+
+setup() {
+    local version url asked=""
+    need_docker
+    lock
+    check_server
+    # a copy from GitHub names its version there
+    if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
+    version=$(env_get KOMA_VERSION)
+    if [ -n "${1:-}" ] && [ "$1" != "$version" ]; then
+        [ -z "$version" ] || [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
+            die "Koma $version is installed: change the version with ./koma update $1"
+        version=$1
+    fi
+    if [ -z "$version" ]; then
+        [ -t 0 ] || die "say which version: ./koma setup <version>"
+        printf 'Version of Koma to install: '
+        read -r version
+    fi
+    case $version in
+        "" | *[!A-Za-z0-9._-]*) die "that is no version" ;;
+    esac
+    env_set KOMA_VERSION "$version"
+    if [ -n "${KOMA_IMAGE:-}" ]; then
+        env_set KOMA_IMAGE "$KOMA_IMAGE"
+        env_set KOMA_RUNNER_IMAGE "$(runner_repository)"
+    fi
+
+    url=$(setting_get KOMA_PUBLIC_URL)
+    if [ -z "$url" ]; then
+        asked=1
+        ask KOMA_PUBLIC_URL "Address people open, as https://koma.example.com"
+        url=$(setting_get KOMA_PUBLIC_URL)
+        setting_set KOMA_PUBLIC_URL "${url%/}"
+    fi
+    if [ -z "$(setting_get KOMA_OIDC_ISSUER)" ]; then
+        asked=1
+        ask KOMA_OIDC_ISSUER "Issuer address of your sign-in provider"
+    fi
+    if [ -z "$(setting_get KOMA_OIDC_CLIENT_ID)" ]; then
+        asked=1
+        say "Register a client there with the redirect address $(setting_get KOMA_PUBLIC_URL)/api/callback"
+        ask KOMA_OIDC_CLIENT_ID "Client id"
+    fi
+    if [ -n "$asked" ]; then
+        ask_reach
+    fi
+    check_private
+    check_network
+
+    mkdir -p backups secrets
+    fetch_images "$version"
+    # Koma runs as user 65532, and only that user and root may look into secrets
+    dc run --rm -T --no-deps folder 'chown 65532:65532 /secrets && chmod 700 /secrets' >/dev/null
+    dc run --rm -T --no-deps tool new-secrets /secrets >/dev/null ||
+        die "the secrets could not be made (above)"
+    if has runner; then
+        dc run --rm -T --no-deps tool runner new-secrets /secrets >/dev/null ||
+            die "the runner's secrets could not be made (above)"
+    fi
+    if ! dc run --rm -T --no-deps folder 'test -f /secrets/oidc_client_secret'; then
+        write_client_secret
+    fi
+    url=$(setting_get KOMA_OIDC_ISSUER)
+    dc run --rm -T --no-deps folder "wget -q -T 10 -O /dev/null '${url%/}/.well-known/openid-configuration'" >/dev/null 2>&1 ||
+        say "note: $url did not answer from a container here: its address, a firewall, or a certificate
+      of your own authority (then: ./koma authority <its pem file>)"
+    check_settings "$version"
+    say ""
+    say "Ready. Next: ./koma start"
+    say "Now keep a copy of ./secrets somewhere safe, apart from the backups. Without it the data is lost:"
+    local keep="secrets docker.yml .env" file
+    for file in local.yaml koma-authority.yaml ca-bundle.pem; do
+        if [ -f "$file" ]; then keep="$keep $file"; fi
+    done
+    say "  sudo tar -czf koma-secrets.tar.gz $keep"
+}
+
+start() {
+    local version part up=1
+    need_docker
+    lock
+    version=$(version_now)
+    fetch_images "$version"
+    repair
+    for part in front $PARTS postgres; do running "$part" || up=; done
+    if has runner; then running runner || up=; fi
+    if [ -n "$up" ]; then
+        say "Koma runs already. After a change of docker.yml: ./koma update"
+        return 0
+    fi
+    say "starting $version"
+    dc up -d || { dc logs --tail 30 migrate >&2 || true; die "Koma did not start (above; ./koma logs)"; }
+    # after a recreate that was cut off, the first run may only remove what was left
+    if has runner && ! running runner; then dc up -d --no-deps runner; fi
+    # shellcheck disable=SC2086
+    all_healthy postgres $PARTS front || die "Koma did not start (./koma logs)"
+    say "Koma runs: $(setting_get KOMA_PUBLIC_URL)"
+    if has runner; then
+        # not waited for: at its first start it downloads the tools
+        say "Running code gets ready by itself (the first time: some minutes). ./koma status says how far it is."
+    fi
+    if [ "$(reach)" = own-proxy ]; then
+        say "Point your proxy at $(listen_line | tr ' ' ':') (DOCKER.md, \"Your own proxy\")"
+    fi
+}
+
+status() {
+    local part id state file
+    need_docker
+    say "version $(version_now), before it $(env_get KOMA_PREVIOUS | grep . || echo none)"
+    for part in front $PARTS postgres; do
+        state=
+        for id in $(ids "$part"); do
+            state="$state $(docker inspect -f '{{.State.Status}}, {{if .State.Health}}{{.State.Health.Status}}{{end}} ({{.Config.Image}})' "$id" | sed 's/@sha256:[0-9a-f]*//')"
+        done
+        printf '  %-9s%s\n' "$part" "${state:- not there}"
+    done
+    if running web; then
+        if dc exec -T web /usr/local/bin/koma-server health web >/dev/null 2>&1; then
+            say "  the web part answers"
+        else
+            say "  the web part does not answer: ./koma logs web"
+        fi
+    fi
+    if has runner; then
+        state=
+        for id in $(ids runner); do
+            state="$state $(docker inspect -f '{{.State.Status}} ({{.Config.Image}})' "$id")"
+        done
+        printf '  %-9s%s\n' runner "${state:- not there}"
+        if running runner; then
+            say "  running code: $(dc exec -T runner /usr/local/bin/koma-server runner status 2>/dev/null || true)"
+        fi
+    fi
+    state=
+    for part in $PARTS; do
+        [ "$(ids "$part" | grep -c .)" -le 1 ] || state=two
+    done
+    if [ -f "$STATE" ] || [ "$state" = two ] || runner_behind; then
+        say "an update or restore was interrupted (or still runs): ./koma start finishes or undoes it"
+    fi
+    file=$(newest dump)
+    say "last backup: ${file:-none yet (./koma backup)}"
+    say "disk free here: $(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }') GB"
+}
+
+logs() {
+    need_docker
+    dc logs --tail 200 "$@"
+}
+
+update() {
+    local version="" pause="" current part old="" id new="" web_old
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --pause) pause=1 ;;
+            -*) usage ;;
+            *) [ -z "$version" ] || usage; version=$1 ;;
+        esac
+        shift
+    done
+    need_docker
+    lock
+    current=$(version_now)
+    version=${version:-$current}
+    fetch_images "$version"
+    repair
+    current=$(version_now)
+    running postgres || die "Koma is not running: ./koma start"
+    for part in $PARTS; do
+        [ "$(ids "$part" | grep -c .)" -eq 1 ] || die "Koma is not running: ./koma start"
+    done
+    check_settings "$version"
+    if [ -n "$pause" ]; then
+        update_pause "$version" "$current"
+    else
+        say "backing up"
+        take_backup || die "the backup failed: nothing was changed"
+        say "updating the database"
+        KOMA_VERSION=$version dc run --rm -T --no-deps migrate ||
+            die "the database was not updated (above), and $current goes on. If it asks for a pause: ./koma update $version --pause"
+        for part in $PARTS; do old="$old $(docker inspect -f '{{.Id}}' "$(ids "$part")")"; done
+        web_old=$(name_of "$(ids web)")
+        front_to "$web_old:8080"
+        UNDO=remove_new
+        say "starting $version beside $current"
+        for part in $PARTS; do
+            KOMA_VERSION=$version dc up -d --no-deps --no-recreate --scale "$part=2" "$part" ||
+                die "$part of $version did not start; $current goes on"
+        done
+        for part in $PARTS; do
+            for id in $(ids "$part"); do
+                case " $old " in *" $(docker inspect -f '{{.Id}}' "$id") "*) ;; *) new="$new $id" ;; esac
+            done
+        done
+        [ "$(echo "$new" | wc -w)" -eq 4 ] || die "the new parts did not all start; $current goes on"
+        for id in $new; do
+            healthy "$id" || {
+                docker logs --tail 30 "$id" >&2 || true
+                die "$version did not become ready (above); $current goes on, nothing to do"
+            }
+        done
+        # from here on the new version stays
+        echo "switch $version $current$old" >"$STATE.new"
+        mv "$STATE.new" "$STATE"
+        UNDO=
+        finish_switch
+    fi
+    update_others "$version"
+    say "Koma $version runs."
+}
+
+# A release that changes the database so that the version before cannot go on: Koma is down
+# while it runs, and a copy of the database is kept until the new version is ready.
+update_pause() {
+    local version=$1 current=$2 copy
+    copy="koma_before_$(date +%s)"
+    echo "pause $version $current $copy" >"$STATE"
+    front_to paused:8080
+    UNDO=undo_pause
+    say "stopping the parts"
+    # shellcheck disable=SC2086
+    dc stop $PARTS
+    say "backing up"
+    take_backup || die "the backup failed"
+    admin_sql -d postgres <<SQL || die "no room for a copy of the database: free some disk"
+CREATE DATABASE $copy OWNER koma_owner TEMPLATE koma;
+REVOKE CONNECT, TEMPORARY ON DATABASE $copy FROM PUBLIC;
+GRANT CONNECT ON DATABASE $copy TO koma_app;
+SQL
+    say "updating the database"
+    KOMA_VERSION=$version dc run --rm -T --no-deps migrate migrate --with-pause ||
+        die "the database was not updated (above)"
+    say "starting $version"
+    # shellcheck disable=SC2086
+    KOMA_VERSION=$version dc up -d --no-deps $PARTS
+    # shellcheck disable=SC2086
+    all_healthy $PARTS || die "$version did not become ready"
+    env_set KOMA_VERSION "$version"
+    if [ "$version" != "$current" ]; then env_set KOMA_PREVIOUS "$current"; fi
+    rm -f "$STATE"
+    UNDO=
+    front_to web:8080
+    admin_sql -d postgres -c "DROP DATABASE IF EXISTS $copy"
+}
+
+# What holds no work of the old version: recreated only when it changed.
+update_others() {
+    # a change of its settings restarts the front proxy, for a few seconds
+    KOMA_VERSION=$1 dc up -d --no-deps front
+    has runner || return 0
+    # after the old version's parts have ended: a runner that stops finishes its jobs first
+    say "the runner: its running jobs end first (up to 11 minutes)"
+    KOMA_VERSION=$1 dc up -d --no-deps runner
+    # after a recreate that was cut off, the first run only removes what was left
+    running runner || KOMA_VERSION=$1 dc up -d --no-deps runner
+}
+
+back() {
+    local previous
+    previous=$(env_get KOMA_PREVIOUS)
+    [ -n "$previous" ] || die "there is no version before this one"
+    update "$previous"
+}
+
+backup() {
+    need_docker
+    lock
+    repair
+    take_backup || die "the backup failed"
+    say "backed up: $(newest dump) and $(newest keys)"
+    say "Copy both to another machine. Keep old .dump files as long as you like, but only the newest .keys file."
+}
+
+# Runs a line of shell inside the Postgres container, where ./backups can be read.
+in_backups() {
+    dc exec -T postgres sh -c "$@"
+}
+
+restore() {
+    local dump keys kept before answer version database stamp
+    need_docker
+    lock
+    version=$(version_now)
+    if [ "${1:-}" = --done ]; then
+        for database in $(admin_sql -d postgres -c "SELECT datname FROM pg_database WHERE datname ~ '^koma_before_'"); do
+            admin_sql -d postgres -c "DROP DATABASE $database"
+            say "removed $database"
+        done
+        in_backups 'rm -rf /backups/before-restore-*'
+        return 0
+    fi
+    [ $# -eq 1 ] || usage
+    dump=${1##*/}
+    case $dump in
+        koma-*[!A-Za-z0-9-]*.dump) die "name a .dump file of ./backups" ;;
+        koma-*.dump) ;;
+        *) die "name a .dump file of ./backups" ;;
+    esac
+    [ -e "backups/$dump" ] || die "no backups/$dump"
+    repair
+    dc up -d --no-deps postgres
+    all_healthy postgres || die "the database does not start"
+    if [ -t 0 ]; then
+        say "What people did after $dump is lost, and everybody signs in again."
+        printf 'Type restore to go on: '
+        read -r answer || answer=
+    else
+        IFS= read -r answer || answer=
+    fi
+    [ "$answer" = restore ] || die "nothing was changed"
+    stamp=$(date +%s)
+    kept="koma_before_$stamp"
+    before="/backups/before-restore-$stamp"
+    front_to paused:8080
+    UNDO=start_again
+    # shellcheck disable=SC2086
+    dc stop $PARTS
+    # What was deleted since the dump has no key in a keys file made now. It goes into a
+    # folder of its own: on a new server it must not replace the keys file brought along.
+    in_postgres "$version" backup "$before" >/dev/null ||
+        say "note: the database as it is could not be backed up; the newest keys file there is will be used"
+    # shellcheck disable=SC2016
+    keys=$(in_backups '
+        new=$(ls "$1"/koma-*.keys 2>/dev/null | tail -n 1)
+        old=$(ls /backups/koma-*.keys 2>/dev/null | tail -n 1)
+        # the one made now, if it is of the same installation: it knows somebody of the other
+        if [ -n "$new" ] && { [ -z "$old" ] || awk "FNR == NR { if (\$1 == \"person\") a[\$2] = 1; next }
+                \$1 == \"person\" && (\$2 in a) { found = 1 } END { exit !found }" "$old" "$new"; }; then
+            echo "$new"
+        else
+            echo "$old"
+        fi' keys "$before")
+    [ -n "$keys" ] || die "no .keys file in ./backups: a restore needs the newest one"
+    echo "restore $kept" >"$STATE"
+    UNDO=undo_restore
+    admin_sql -d postgres -c "ALTER DATABASE koma RENAME TO $kept"
+    in_postgres "$version" restore "/backups/$dump" koma "$keys" || die "the restore failed (above)"
+    KOMA_VERSION=$version dc run --rm -T --no-deps migrate ||
+        die "the restored database was not brought up to date"
+    rm -f "$STATE"
+    UNDO=
+    # shellcheck disable=SC2086
+    dc up -d --no-deps $PARTS
+    # shellcheck disable=SC2086
+    all_healthy $PARTS || die "restored, but Koma does not start: ./koma logs"
+    front_to web:8080
+    say "Restored $dump. Block again who was blocked after it."
+    say "The database as it was is kept until: ./koma restore --done"
+}
+
+# Stopped on purpose, and then nothing was changed.
+# shellcheck disable=SC2329 # undone by name
+start_again() {
+    # shellcheck disable=SC2086
+    dc up -d --no-deps $PARTS
+    front_to web:8080
+}
+
+people() {
+    KOMA_VERSION=$(version_now) dc run --rm -T --no-deps migrate people "$@"
+}
+
+# block or unblock one person, found by id, e-mail or sign-in subject.
+person() {
+    local action=$1 who=$2 found answer count
+    need_docker
+    case $who in
+        ????????-????-????-????-????????????) people "$action" "$who"; return ;;
+    esac
+    found=$(people find "$who") || die "the search failed"
+    count=$(printf '%s\n' "$found" | grep -c '^id ' || true)
+    say "$found"
+    [ "$count" -ne 0 ] || exit 1
+    [ "$count" -eq 1 ] || die "more than one: ./koma $action <id>"
+    [ -t 0 ] || die "say the id: ./koma $action <id>"
+    printf '%s this person? [y/N]: ' "$action"
+    read -r answer || answer=
+    case $answer in
+        [Yy]*) people "$action" "$(printf '%s\n' "$found" | sed -n 's/^id  *//p')" ;;
+        *) die "nothing was changed" ;;
+    esac
+}
+
+main() {
+    cd "$(dirname "$0")"
+    [ -f docker.yml ] || die "no docker.yml beside this script"
+    local command=${1:-}
+    [ $# -eq 0 ] || shift
+    case $command in
+        setup) setup "$@" ;;
+        secret) new_client_secret ;;
+        authority) [ $# -eq 1 ] || usage; authority "$(cd "$OLDPWD" && realpath "$1")" ;;
+        start) start ;;
+        status) status ;;
+        logs) logs "$@" ;;
+        update) update "$@" ;;
+        back) back ;;
+        backup) backup ;;
+        restore) restore "$@" ;;
+        block | unblock) [ $# -eq 1 ] || usage; person "$command" "$1" ;;
+        *) usage ;;
+    esac
+}
+
+# one line, read whole before anything runs: a newer copy of this file may replace it
+main "$@"; exit

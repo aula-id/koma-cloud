@@ -18,10 +18,11 @@ x-settings: &settings
   # ---------- when you need them (DOCKER.md, "Settings") ----------
   # sign-in or model service on a private address: "name:443 other:8443"
   KOMA_PRIVATE_HOSTS: ""
-  # The sign-in brings each person's model address and key (the sign-in specification). Only
-  # if your provider uses other field names:
-  # KOMA_MODEL_ADDRESS_FIELD: "koma_model_address"
-  # KOMA_MODEL_KEY_FIELD: "koma_model_key"
+  # The sign-in brings each person's model address and key (the sign-in specification). Change
+  # only if your provider uses other field names. Keep both lines: without them nobody can use
+  # a model.
+  KOMA_MODEL_ADDRESS_FIELD: "koma_model_address"
+  KOMA_MODEL_KEY_FIELD: "koma_model_key"
   # KOMA_MODELS_FIELD: "koma_models"          # named here, the list is a must: none sent, none allowed
   # KOMA_ORGS_ENDPOINT: "https://..."         # organisations that pay for their own use
   # KOMA_LINK_HELP: "https://..."             # also KOMA_LINK_TOP_UP, _TERMS, _PRIVACY

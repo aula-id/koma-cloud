@@ -5,8 +5,9 @@
 #   ./koma start               starts everything
 #   ./koma status              what runs, and what is wrong
 #   ./koma logs [part]         the last lines; -f follows them
-#   ./koma update [version]    a new version, or your changes of docker.yml, without a stop
-#   ./koma update <version> --pause   for a release that says it needs a pause
+#   ./koma update [version]    a new version (none named: the newest), without a stop;
+#                              also applies your changes of docker.yml
+#   ./koma update [version] --pause   for a release that says it needs a pause
 #   ./koma back                one step back, to the version before
 #   ./koma backup              the database, into ./backups
 #   ./koma restore <dump>      puts a backup in place of the database
@@ -27,7 +28,7 @@ export COMPOSE_PROGRESS=quiet
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'koma: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,19s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,20s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 
 # ---------- Docker ----------
 
@@ -52,6 +53,8 @@ env_get() {
 }
 
 env_set() {
+    # a copy first: .env may hold a storage key, and keeps the rights its owner gave it
+    if [ -f .env ]; then cp -p .env .env.new; fi
     { if [ -f .env ]; then grep -v "^$1=" .env || true; fi; printf '%s=%s\n' "$1" "$2"; } >.env.new
     mv .env.new .env
 }
@@ -127,6 +130,103 @@ fetch_images() {
         docker image inspect "$(env_get "KOMA_$(echo "$name" | tr a-z A-Z)_IMAGE")" >/dev/null 2>&1 ||
             docker load -q -i "$packed" >/dev/null
     done
+}
+
+# ---------- which version ----------
+
+# What a Koma image says its version is, by the program's own command: nothing is started,
+# with no network and no volume. Every released image has it.
+image_version() {
+    local said
+    said=$(docker run --rm --pull never --network none --read-only --cap-drop ALL "$1" version 2>/dev/null) ||
+        return 1
+    said=$(printf '%s\n' "$said" | sed -n 's/^koma-server \([0-9][A-Za-z0-9._-]*\), build .*/\1/p')
+    [ -n "$said" ] || return 1
+    printf '%s\n' "$said"
+}
+
+repositories() {
+    repository
+    if has runner; then runner_repository; fi
+}
+
+# Fetches the images tagged "latest" and sets NEWEST to the version they say. Changes nothing
+# of the installation. $1: what the person can do instead, if this cannot be done.
+find_newest() {
+    local name said
+    NEWEST=
+    for name in $(repositories); do
+        case $name in
+            */*) ;;
+            *) die "$name is not in a registry, so there is no newest version of it; nothing was changed. $1" ;;
+        esac
+        docker pull -q "$name:latest" >/dev/null 2>&1 ||
+            die "cannot fetch $name:latest (no network?), so the newest version is not known; nothing was changed. $1"
+        said=$(image_version "$name:latest") ||
+            die "$name:latest does not say its version; nothing was changed. $1"
+        [ -z "$NEWEST" ] || [ "$said" = "$NEWEST" ] ||
+            die "the newest images are not of one version (Koma $NEWEST, its runner $said); nothing was changed. Try again later. $1"
+        NEWEST=$said
+    done
+}
+
+# Gives the fetched "latest" images their exact number: docker.yml asks for them by it.
+take_newest() {
+    local name
+    for name in $(repositories); do
+        docker tag "$name:latest" "$name:$NEWEST"
+    done
+}
+
+# Whether version $1 comes after version $2.
+newer() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+# An .env that holds "latest" gets the exact number, so that a restart changes nothing: of
+# what runs here already, else of the newest. $1: the command, for what to type instead.
+pin_version() {
+    local part id image said version=
+    [ "$(env_get KOMA_VERSION)" = latest ] || return 0
+    for part in web runner; do
+        has "$part" || continue
+        id=$(ids "$part" | head -n 1)
+        [ -n "$id" ] || continue
+        image=$(docker inspect -f '{{.Image}}' "$id")
+        said=$(image_version "$image") ||
+            die "the running $part does not say its version: ./koma $1 <version>; nothing was changed"
+        [ -z "$version" ] || [ "$said" = "$version" ] ||
+            die "web runs $version and the runner $said: ./koma $1 <version>; nothing was changed"
+        version=$said
+        if [ "$part" = web ]; then
+            docker tag "$image" "$(repository):$version"
+        else
+            docker tag "$image" "$(runner_repository):$version"
+        fi
+    done
+    if [ -z "$version" ]; then
+        [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
+            die ".env says latest, but this server holds data of Koma already and nothing runs: name the
+      version it ran, ./koma setup <version>; nothing was changed"
+        find_newest "Name a version instead: ./koma $1 <version>"
+        take_newest
+        version=$NEWEST
+    fi
+    env_set KOMA_VERSION "$version"
+    say ".env said latest: that is $version here, and it is written there now"
+}
+
+# One sum of what the parts are started with: docker.yml, .env, files of your own, secrets.
+fingerprint() {
+    local file secrets
+    secrets=$(dc run --rm -T --no-deps folder 'cksum /secrets/*' </dev/null) || return 1
+    {
+        printf '%s\n' "$secrets"
+        grep -vE '^KOMA_(VERSION|PREVIOUS)=' .env 2>/dev/null || true
+        for file in docker.yml $(env_get COMPOSE_FILE | tr : ' ') ca-bundle.pem; do
+            if [ -f "$file" ]; then cat "$file"; fi
+        done
+    } | cksum
 }
 
 # Whether docker.yml has this service.
@@ -229,7 +329,7 @@ in_postgres() {
     shift 2
     # shellcheck disable=SC2016
     KOMA_VERSION=$version dc run --rm -T --no-deps tool script "$script" |
-        dc exec -T postgres sh -c 'cat >/tmp/koma.sh && PGHOST=/var/run/postgresql PGUSER=postgres PGPASSWORD=$(cat /run/secrets/postgres_admin_password) exec sh /tmp/koma.sh "$@"' koma.sh "$@"
+        dc exec -T -e "KOMA_S3_KEEP_DAYS=$(env_get KOMA_S3_KEEP_DAYS | tr -cd 0-9)" postgres sh -c 'cat >/tmp/koma.sh && PGHOST=/var/run/postgresql PGUSER=postgres PGPASSWORD=$(cat /run/secrets/postgres_admin_password) exec sh /tmp/koma.sh "$@"' koma.sh "$@"
 }
 
 take_backup() {
@@ -598,6 +698,10 @@ add_private() {
 
 check_settings() {
     local part
+    # a docker.yml kept from an older release would leave the storage off without a word
+    if [ -n "$(env_get KOMA_S3_ENDPOINT)" ] && ! grep -q '^ *KOMA_S3_ENDPOINT:' docker.yml; then
+        die "docker.yml has no KOMA_S3_ lines for what .env sets: DOCKER.md, \"Files in S3\""
+    fi
     for part in $PARTS; do
         check_one "$1" "$part" check-config "$part"
     done
@@ -612,7 +716,7 @@ check_one() {
     case $said in
         *[Cc]lient[Ss]ecret* | *CLIENT_SECRET*) say "koma: the client secret again: ./koma secret" >&2 ;;
     esac
-    die "$version does not take a setting of docker.yml or a secret (above); nothing was changed"
+    die "$version does not take a setting of docker.yml or .env, or a secret (above); nothing was changed"
 }
 
 # ---------- commands ----------
@@ -679,25 +783,37 @@ setup() {
     check_server
     # a copy from GitHub names its version there
     if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
-    version=$(env_get KOMA_VERSION)
-    if [ -n "${1:-}" ] && [ "$1" != "$version" ]; then
-        [ -z "$version" ] || [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
-            die "Koma $version is installed: change the version with ./koma update $1"
-        version=$1
-    fi
-    if [ -z "$version" ]; then
-        [ -t 0 ] || die "say which version: ./koma setup <version>"
-        printf 'Version of Koma to install: '
-        read -r version
-    fi
-    case $version in
-        "" | *[!A-Za-z0-9._-]*) die "that is no version" ;;
-    esac
-    env_set KOMA_VERSION "$version"
+    if [ "${1:-}" = latest ]; then shift; fi
+    # before anything reads which images to ask for
     if [ -n "${KOMA_IMAGE:-}" ]; then
         env_set KOMA_IMAGE "$KOMA_IMAGE"
         env_set KOMA_RUNNER_IMAGE "$(runner_repository)"
     fi
+    version=$(env_get KOMA_VERSION)
+    # an installation that runs already is not moved by setup
+    if [ "$version" = latest ] && [ -n "$(ids web)" ]; then
+        pin_version setup
+        version=$(env_get KOMA_VERSION)
+    fi
+    if [ -n "${1:-}" ] && [ "$1" != "$version" ]; then
+        [ -z "$version" ] || [ "$version" = latest ] ||
+            [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
+            die "Koma $version is installed: change the version with ./koma update $1"
+        version=$1
+    fi
+    case $version in
+        "" | latest)
+            [ -z "$version" ] || [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
+                die ".env says latest, but this server holds data of Koma already and nothing runs: name the
+      version it ran, ./koma setup <version>; nothing was changed"
+            find_newest "Name a version instead: ./koma setup <version>"
+            take_newest
+            version=$NEWEST
+            say "the newest version is $version"
+            ;;
+        *[!A-Za-z0-9._-]*) die "that is no version" ;;
+    esac
+    env_set KOMA_VERSION "$version"
 
     url=$(setting_get KOMA_PUBLIC_URL)
     if [ -z "$url" ]; then
@@ -753,9 +869,14 @@ start() {
     local version part up=1
     need_docker
     lock
+    pin_version start
     version=$(version_now)
     fetch_images "$version"
     repair
+    local none=1
+    for part in front $PARTS postgres runner; do
+        if has "$part" && running "$part"; then none=; fi
+    done
     for part in front $PARTS postgres; do running "$part" || up=; done
     if has runner; then running runner || up=; fi
     if [ -n "$up" ]; then
@@ -768,6 +889,8 @@ start() {
     if has runner && ! running runner; then dc up -d --no-deps runner; fi
     # shellcheck disable=SC2086
     all_healthy postgres $PARTS front || die "Koma did not start (./koma logs)"
+    # only when every part was started just now is all of docker.yml and secrets in use
+    if [ -n "$none" ]; then fingerprint >.applied || rm -f .applied; fi
     say "Koma runs: $(setting_get KOMA_PUBLIC_URL)"
     if has runner; then
         # not waited for: at its first start it downloads the tools
@@ -824,7 +947,7 @@ logs() {
 }
 
 update() {
-    local version="" pause="" current part old="" id new="" web_old
+    local version="" pause="" current part old="" id new="" web_old look="" mark
     while [ $# -gt 0 ]; do
         case $1 in
             --pause) pause=1 ;;
@@ -833,10 +956,21 @@ update() {
         esac
         shift
     done
+    if [ "$version" = latest ]; then version=; fi
     need_docker
     lock
+    pin_version update
     current=$(version_now)
-    version=${version:-$current}
+    if [ -z "$version" ]; then
+        # a Koma you built yourself (Dockerfile.example) has no newest: docker.yml is applied
+        case $(repository) in
+            */*) [ "${current%-own}" != "$current" ] || look=1 ;;
+        esac
+        if [ -n "$look" ]; then
+            find_newest "To apply your changes of docker.yml, or to update from files in ./images, name the version: ./koma update <version> (you run $current)"
+        fi
+        version=$current
+    fi
     fetch_images "$version"
     repair
     current=$(version_now)
@@ -844,6 +978,28 @@ update() {
     for part in $PARTS; do
         [ "$(ids "$part" | grep -c .)" -eq 1 ] || die "Koma is not running: ./koma start"
     done
+    mark=$(fingerprint) || die "the secrets cannot be looked at (above); nothing was changed"
+    if [ -n "$look" ]; then
+        if newer "$NEWEST" "$current"; then
+            say "the newest version is $NEWEST; you run $current"
+            take_newest
+            version=$NEWEST
+            fetch_images "$version"
+        else
+            version=$current
+            if [ "$NEWEST" = "$current" ]; then
+                say "Koma $current is the newest version"
+            else
+                say "Koma $current is newer than the newest published, $NEWEST: it stays"
+            fi
+            if [ "$mark" = "$(cat .applied 2>/dev/null)" ]; then
+                say "docker.yml, .env and the secrets are as they were: nothing was changed"
+                return 0
+            fi
+            say "applying your settings to it"
+        fi
+    fi
+    check_storage "$version" "$current" "$pause"
     check_settings "$version"
     if [ -n "$pause" ]; then
         update_pause "$version" "$current"
@@ -881,7 +1037,41 @@ update() {
         finish_switch
     fi
     update_others "$version"
+    printf '%s\n' "$mark" >.applied
     say "Koma $version runs."
+}
+
+# Files in S3 need every running part to have the settings, and version 1.0.0 has no way to
+# read them. $1: the new version, $2: the running one, $3: set for --pause.
+check_storage() {
+    local version=$1 current=$2 pause=$3 part id holds
+    case $version in
+        1.0.0 | 1.0.0-*)
+            holds=$(admin_sql -d koma -c "SELECT to_regproc('public.koma_holds_objects') IS NOT NULL") ||
+                die "the database does not answer: ./koma logs postgres"
+            if [ "$holds" = t ]; then
+                holds=$(admin_sql -d koma -c "SELECT koma_holds_objects()") ||
+                    die "the database does not answer: ./koma logs postgres"
+            fi
+            [ "$holds" != t ] ||
+                die "files are in S3 storage and $version cannot read them: it needs 1.0.1 or newer; nothing was changed"
+            ;;
+    esac
+    [ -n "$(env_get KOMA_S3_ENDPOINT)" ] || return 0
+    case $current in
+        1.0.0 | 1.0.0-*)
+            die "first update without S3: take the KOMA_S3_ lines out of .env, ./koma update $version, then put them
+      back and ./koma update --pause; nothing was changed"
+            ;;
+    esac
+    [ -z "$pause" ] || return 0
+    for part in $PARTS; do
+        for id in $(ids "$part"); do
+            docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | grep '^KOMA_S3_ENDPOINT=.' >/dev/null ||
+                die "turning S3 on needs a pause, so that no part without its settings runs beside the new ones:
+      ./koma update $version --pause; nothing was changed"
+        done
+    done
 }
 
 # A release that changes the database so that the version before cannot go on: Koma is down
@@ -977,6 +1167,10 @@ restore() {
     all_healthy postgres || die "the database does not start"
     if [ -t 0 ]; then
         say "What people did after $dump is lost, and everybody signs in again."
+        if [ -n "$(env_get KOMA_S3_ENDPOINT)" ]; then
+            say "Files are in S3. If this is a trial and the real server still runs, stop here and point"
+            say "KOMA_S3_BUCKET in .env at a copy of the bucket: this server deletes objects in it."
+        fi
         printf 'Type restore to go on: '
         read -r answer || answer=
     else

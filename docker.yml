@@ -26,13 +26,40 @@ x-settings: &settings
   # KOMA_MODELS_FIELD: "koma_models"          # named here, the list is a must: none sent, none allowed
   # KOMA_ORGS_ENDPOINT: "https://..."         # organisations that pay for their own use
   # KOMA_LINK_HELP: "https://..."             # also KOMA_LINK_TOP_UP, _TERMS, _PRIVACY
+  # Where people's files are kept (DOCKER.md, "Where files are kept"): "duplicate" keeps them on
+  # this server and a sealed copy in the person's browser; "bucket" only on this server;
+  # "browser" keeps them in the person's browser, and here only while needed. Read that part
+  # first: a backup then does not hold those files.
+  # KOMA_STORAGE: "duplicate"
   # KOMA_STORAGE_PER_PERSON_MB: "2048"
+  # KOMA_ZIP_MB: "100"                        # the largest ZIP of a project, 100 at most
   # KOMA_LIMIT_SIGN_INS_PER_MINUTE: "60"      # per address: raise it for an office behind one
   # KOMA_WORKER_CONCURRENCY: "4"              # chats answered at once
-  # KOMA_ADVISORY_URL: "https://api.osv.dev"  # find known problems in packages
+  # A check of code takes longer and asks the model more for more code. These are the most:
+  # KOMA_CHECK_MAX_STEPS: "240"               # answers of the model for one check
+  # KOMA_CHECK_MAX_MINUTES: "120"             # time one check may work
+  # KOMA_LIMIT_MODEL_OUTPUT_TOKENS: "32000"   # most tokens of one model answer; "0": send no limit
+  # Known problems in packages are looked up at https://api.osv.dev, a public service run by
+  # Google: names and versions of packages are sent there, never code. "off" sends nothing.
+  # KOMA_ADVISORY_URL: "off"
+  # INTERNET SEARCH in chats, off unless set. Your own OpenSERP server: the words of a search go
+  # to it and to the engines it asks, and pages found are read from their sites. A private
+  # address is fine here; with firewall.sh also list it in WORK_ALLOW. DOCKER.md, "The settings".
+  # KOMA_OPENSERP_URL: "http://openserp.your.company:7000"
+  # KOMA_OPENSERP_ENGINES: "duckduckgo"       # which engines it asks, several with commas
   # KOMA_LIVE_ENABLED: "true"                 # checks of websites; also set the next line
   # KOMA_LIVE_ABOUT_URL: "https://..."        # your page that says who is knocking
   # KOMA_METRICS: "0.0.0.0:9100"              # numbers for monitoring; open the ports below
+
+  # files in S3 storage, else in the database: the values go in .env (DOCKER.md, "Files in S3")
+  KOMA_S3_ENDPOINT: ${KOMA_S3_ENDPOINT:-}
+  KOMA_S3_BUCKET: ${KOMA_S3_BUCKET:-}
+  KOMA_S3_REGION: ${KOMA_S3_REGION:-}
+  KOMA_S3_ACCESS_KEY: ${KOMA_S3_ACCESS_KEY:-}
+  KOMA_S3_SECRET_KEY: ${KOMA_S3_SECRET_KEY:-}
+  KOMA_S3_PREFIX: ${KOMA_S3_PREFIX:-}
+  KOMA_S3_KEEP_DAYS: ${KOMA_S3_KEEP_DAYS:-}
+  KOMA_S3_CACHE_MB: ${KOMA_S3_CACHE_MB:-}
 
   # ---------- as delivered ----------
   KOMA_TRUSTED_PROXIES: 172.31.250.2  # the front proxy below
@@ -46,6 +73,9 @@ x-code: &code                         # for `web` and `work`
   KOMA_RUNNER_CERTIFICATE_FILE: /run/secrets/runner_certificate
   # KOMA_RUNNER_SECONDS: "600"        # the longest one run may take
   # KOMA_RUNNER_MINUTES_PER_DAY: "60" # per person
+  # Without the two lines above (no runner), code runs in each person's own browser instead.
+  # Take the # away to have no code run at all:
+  # KOMA_BROWSER_RUN: "off"
 
 x-runner: &runner                     # for `runner`
   KOMA_RUNNER_CERTIFICATE_FILE: /run/secrets/runner_certificate

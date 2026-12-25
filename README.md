@@ -5,7 +5,8 @@ Work with an AI model on your source code, in the browser, on your own server.
 - **Chat with your repository.** Connect any Git server, ask, and review each change before it is
   pushed.
 - **Check your code** for security problems.
-- **Run code safely.** Builds and tests run in a sandbox of their own (gVisor).
+- **Run code safely.** In your own browser (Python, JavaScript, PHP, Ruby, SQL and more, with a live
+  preview), or builds and tests in a sandbox on the server (gVisor).
 - **Your sign-in, your models, your data.** One Linux server, one database, no telemetry.
 
 | | [Solo](#solo) | [Without downtime](#without-downtime) |
@@ -13,7 +14,7 @@ Work with an AI model on your source code, in the browser, on your own server.
 | For | you, or a small group | a company |
 | What you use | a few `docker run` commands | the script `koma` and `docker.yml` |
 | Updates | a few seconds of pause | no pause, and one step back |
-| Runs code in a sandbox | no | yes |
+| Runs code | in the browser | in the browser, or in a sandbox on the server |
 | Server | a small one: about 100 MB of memory when idle | 4 CPUs, 16 GB memory, 50 GB disk |
 
 **Both need** a Linux server (x86-64) with Docker, a domain name that points at it with ports 80
@@ -102,11 +103,11 @@ Every day:
 ```sh
 sudo ./koma status
 sudo ./koma backup
-sudo ./koma update 1.0.1     # a new version: nobody is cut off
+sudo ./koma update           # the newest version: nobody is cut off
 sudo ./koma back             # one version back
 ```
 
-`setup` copies [.env.example](.env.example), which names the version, to `.env`. The other settings
+`setup` takes the newest version and writes its number to `.env`. The other settings
 are at the top of [docker.yml](docker.yml). **Keep a copy of `secrets/`:** without it the stored data
 is lost.
 

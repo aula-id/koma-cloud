@@ -1,0 +1,106 @@
+# Koma for you, or a small group. Change these four values, then: docker compose up -d
+x-yours:
+  address: &address "https://koma.example.com"
+  sign-in: &sign-in "https://id.example.com"
+  client-id: &client-id "koma"
+  client-secret: &client-secret "your-client-secret"
+
+# Nothing to change below. Keep a copy of the folder `secrets`: without it the stored data is lost.
+name: koma-solo
+
+x-settings: &settings
+  KOMA_PUBLIC_URL: *address
+  KOMA_OIDC_ISSUER: *sign-in
+  KOMA_OIDC_CLIENT_ID: *client-id
+  KOMA_OIDC_CLIENT_SECRET_FILE: /secrets/oidc_client_secret
+  KOMA_MODEL_ADDRESS_FIELD: koma_model_address
+  KOMA_MODEL_KEY_FIELD: koma_model_key
+  KOMA_MAIN_KEYS_FILE: /secrets/main_keys
+  KOMA_GIT_KEYS_FILE: /secrets/git_keys
+  KOMA_DATABASE_WEB_PASSWORD_FILE: /secrets/db_web_password
+  KOMA_DATABASE_WORK_PASSWORD_FILE: /secrets/db_work_password
+  KOMA_DATABASE_GIT_PASSWORD_FILE: /secrets/db_git_password
+  KOMA_DATABASE_LIVE_PASSWORD_FILE: /secrets/db_live_password
+  KOMA_TRUSTED_PROXIES: 172.31.246.10
+
+x-koma: &koma
+  image: ghcr.io/aula-id/koma-cloud:latest
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # HTTPS, with a certificate that it gets and renews itself
+  https:
+    image: caddy:2-alpine
+    command: [sh, -c, 'exec caddy reverse-proxy --from "$$ADDRESS" --to koma:8080']
+    environment: { ADDRESS: *address }
+    ports: ["80:80", "443:443"]
+    volumes: ["certs:/data"]
+    networks: { default: { ipv4_address: 172.31.246.10 } }
+    restart: unless-stopped
+    depends_on: [koma]
+
+  koma:
+    <<: *koma
+    environment: *settings
+    volumes: ["./secrets:/secrets:ro", "socket:/run/postgresql"]
+    restart: unless-stopped
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  database:
+    image: postgres:16-alpine
+    network_mode: none
+    entrypoint:
+      - sh
+      - -c
+      - install -m 444 /secrets/postgres_admin_password /admin &&
+        install -m 444 /secrets/roles.sql /docker-entrypoint-initdb.d/ &&
+        exec docker-entrypoint.sh postgres
+    environment:
+      POSTGRES_PASSWORD_FILE: /admin
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    volumes: ["./secrets:/secrets:ro", "data:/var/lib/postgresql/data", "socket:/var/run/postgresql"]
+    healthcheck:
+      # only the database itself is process 1, not the first setup before it
+      test: ["CMD-SHELL", 'grep -qx postgres /proc/1/comm && pg_isready -q']
+      interval: 3s
+      retries: 40
+    restart: unless-stopped
+    depends_on: { new-secrets: { condition: service_completed_successfully } }
+
+  # These three do one thing at each start, and end. What is there already is kept.
+  folder:
+    image: postgres:16-alpine
+    network_mode: none
+    entrypoint:
+      - sh
+      - -c
+      - rm -f /secrets/oidc_client_secret && printf %s "$$SECRET" >/secrets/oidc_client_secret &&
+        chmod 400 /secrets/oidc_client_secret && chown -R 65532:65532 /secrets
+    environment: { SECRET: *client-secret }
+    volumes: ["./secrets:/secrets"]
+
+  new-secrets:
+    <<: *koma
+    command: [new-secrets, /secrets]
+    network_mode: none
+    volumes: ["./secrets:/secrets"]
+    depends_on: { folder: { condition: service_completed_successfully } }
+
+  migrate:
+    <<: *koma
+    command: [migrate]
+    network_mode: none
+    environment:
+      <<: *settings
+      KOMA_DATABASE_OWNER_PASSWORD_FILE: /secrets/db_owner_password
+    volumes: ["./secrets:/secrets:ro", "socket:/run/postgresql"]
+    depends_on: { database: { condition: service_healthy } }
+
+networks:
+  default: { ipam: { config: [{ subnet: 172.31.246.0/24 }] } }
+
+volumes:
+  data: { name: koma-solo-data }
+  socket: { name: koma-solo-socket }
+  certs: { name: koma-solo-certs }

@@ -50,7 +50,7 @@ All settings are at the top of [docker.yml](docker.yml).
 
 ## More
 
-- **A small server, just for you:** [Koma with `docker run`](docs/solo.md).
+- **Just for you, or a small group:** [one file and `docker compose up -d`](docs/solo.md).
 - **Want it done for you?** We set up Koma Cloud on your server, with updates and help: https://koma.run
 - **Images:** `ghcr.io/aula-id/koma-cloud` (the program), `koma-code-executor` (runs code in a sandbox)
   and `koma-helper` (only for a Koma that signs in with the server's own password). Each version has its

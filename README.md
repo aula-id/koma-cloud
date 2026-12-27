@@ -120,8 +120,10 @@ help: https://koma.run
 |---|---|
 | `ghcr.io/aula-id/koma-cloud` | the program |
 | `ghcr.io/aula-id/koma-code-executor` | runs people's code, each job in a sandbox |
+| `ghcr.io/aula-id/koma-helper` | files for a Koma that signs in with the server's own password; never run by hand |
 
 Each version has its own tag; `latest` is the newest.
+`checksums/` holds the SHA-256 of each release since 1.0.6.
 
 ## Licence
 

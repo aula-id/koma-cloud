@@ -26,6 +26,11 @@ x-settings: &settings
   # KOMA_MODELS_FIELD: "koma_models"          # named here, the list is a must: none sent, none allowed
   # KOMA_ORGS_ENDPOINT: "https://..."         # organisations that pay for their own use
   # KOMA_LINK_HELP: "https://..."             # also KOMA_LINK_TOP_UP, _TERMS, _PRIVACY
+  # The Koma phone app can be connected to a person's account, on unless "off". A connected
+  # phone is signed out after so many days, or sooner when not used for so many.
+  # KOMA_PHONES: "off"
+  # KOMA_PHONE_DAYS: "90"
+  # KOMA_PHONE_IDLE_DAYS: "30"
   # Where people's files are kept (DOCKER.md, "Where files are kept"): "duplicate" keeps them on
   # this server and a sealed copy in the person's browser; "bucket" only on this server;
   # "browser" keeps them in the person's browser, and here only while needed. Read that part

@@ -23,12 +23,38 @@ PARTS="web work git live"
 # written while something is half done: what the next command has to finish or undo
 STATE=.update
 UNDO=
+# set by this run only, never taken from the environment
+PAGE_JOB= PAGE_NAME= PROBLEM= YES= FROM_PAGE= BACK= HOST_TARGET= BEFORE_SWITCH= CERT_WORK= WATCHING= OWN= STARTING=
 # the script says what it does; Compose's own lists of made things only hide questions
 export COMPOSE_PROGRESS=quiet
 
 say() { printf '%s\n' "$*"; }
-die() { printf 'koma: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,20s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+die() {
+    PROBLEM=$*
+    printf 'koma: %s\n' "$*" >&2
+    exit 1
+}
+usage() {
+    sed -n '2,20s/^# \{0,1\}//p' "$0" >&2
+    # a Koma on your own server has a few more
+    if [ -f standalone.yml ]; then
+        cat >&2 <<'END'
+
+  ./koma setup --standalone  sets up, or repairs, this Koma of your own
+  ./koma login [purpose]     a code that works once: sign-in, terminal, firewall, address <name>
+  ./koma login passwords on|off|ssh
+  ./koma address             also: name <domain>, ip, http, back, retry, certificate <chain> <key>
+  ./koma helper remove       takes the server helper away
+  ./koma logs helper         what the server helper did
+  ./koma identity keep|new   after this server was copied
+END
+    fi
+    exit 2
+}
+
+# A Koma on your own server says more (standalone/); elsewhere there is nothing to tell.
+page_step() { :; }
+tell_page() { :; }
 
 # ---------- Docker ----------
 
@@ -55,8 +81,11 @@ env_get() {
 env_set() {
     # a copy first: .env may hold a storage key, and keeps the rights its owner gave it
     if [ -f .env ]; then cp -p .env .env.new; fi
-    { if [ -f .env ]; then grep -v "^$1=" .env || true; fi; printf '%s=%s\n' "$1" "$2"; } >.env.new
-    mv .env.new .env
+    local rest=""
+    if [ -f .env ]; then rest=$(grep -v "^$1=" .env || true); fi
+    # one chain: on a full disk half a file must not take .env's place
+    { [ -z "$rest" ] || printf '%s\n' "$rest"; } >.env.new && printf '%s=%s\n' "$1" "$2" >>.env.new &&
+        mv .env.new .env
 }
 
 version_now() {
@@ -66,7 +95,9 @@ version_now() {
     printf '%s\n' "$version"
 }
 
+# A Koma on your own server takes only our images (check_images refuses another that is named).
 repository() {
+    [ -z "$OWN" ] || { echo ghcr.io/aula-id/koma-cloud; return 0; }
     local name=${KOMA_IMAGE:-$(env_get KOMA_IMAGE)}
     printf '%s\n' "${name:-ghcr.io/aula-id/koma-cloud}"
 }
@@ -80,6 +111,7 @@ arch() {
 
 # The image of the runner: beside Koma's own, unless named.
 runner_repository() {
+    [ -z "$OWN" ] || { echo ghcr.io/aula-id/koma-code-executor; return 0; }
     local name=${KOMA_RUNNER_IMAGE:-$(env_get KOMA_RUNNER_IMAGE)}
     if [ -z "$name" ]; then
         name=$(repository)
@@ -118,17 +150,32 @@ fetch_one() {
         die "no image $image here: put $packed beside docker.yml, or: docker load -i <file>"
 }
 
+# The file of ./images with the database's or the front proxy's image ($1), if it has to be
+# loaded. A folder for a host without internet carries these two as well.
+carried() {
+    local packed
+    packed="images/koma-$1-$(arch).tar.gz"
+    [ -f "$packed" ] || return 0
+    # .env names what the folder carries
+    docker image inspect "$(env_get "KOMA_$(echo "$1" | tr a-z A-Z)_IMAGE")" >/dev/null 2>&1 || echo "$packed"
+}
+
 fetch_images() {
     local packed name
-    fetch_one "$(repository)" koma-cloud "$1"
-    if has runner; then fetch_one "$(runner_repository)" koma-code-executor "$1"; fi
-    # a folder for a host without internet carries the other two images as well
+    if [ -n "$OWN" ]; then
+        # before anything of the folder is loaded
+        for name in postgres front; do
+            packed=$(carried "$name")
+            [ -z "$packed" ] || check_listed "$packed"
+        done
+        own_fetch "$1"
+    else
+        fetch_one "$(repository)" koma-cloud "$1"
+        if has runner; then fetch_one "$(runner_repository)" koma-code-executor "$1"; fi
+    fi
     for name in postgres front; do
-        packed="images/koma-$name-$(arch).tar.gz"
-        [ -f "$packed" ] || continue
-        # .env names what the folder carries
-        docker image inspect "$(env_get "KOMA_$(echo "$name" | tr a-z A-Z)_IMAGE")" >/dev/null 2>&1 ||
-            docker load -q -i "$packed" >/dev/null
+        packed=$(carried "$name")
+        [ -z "$packed" ] || docker load -q -i "$packed" >/dev/null
     done
 }
 
@@ -155,6 +202,10 @@ repositories() {
 find_newest() {
     local name said
     NEWEST=
+    if [ -n "$OWN" ]; then
+        own_find_newest "$1"
+        return 0
+    fi
     for name in $(repositories); do
         case $name in
             */*) ;;
@@ -173,6 +224,8 @@ find_newest() {
 # Gives the fetched "latest" images their exact number: docker.yml asks for them by it.
 take_newest() {
     local name
+    # on your own server nothing is used before its checksum is (own_fetch)
+    [ -z "$OWN" ] || return 0
     for name in $(repositories); do
         docker tag "$name:latest" "$name:$NEWEST"
     done
@@ -267,10 +320,12 @@ all_healthy() {
 
 # Where the front proxy sends people: one web container, all of them, or nobody.
 front_to() {
+    local file=/tmp/Caddyfile
+    [ ! -f standalone.yml ] || file=/etc/koma/Caddyfile
     running front || dc up -d --no-deps front
     healthy "$(dc ps -q front)" || die "the front proxy does not start: ./koma logs front"
     dc exec -T -e "KOMA_UPSTREAM=$1" front \
-        caddy reload --config /tmp/Caddyfile --adapter caddyfile >/dev/null 2>&1 ||
+        caddy reload --config "$file" --adapter caddyfile >/dev/null 2>&1 ||
         die "the front proxy did not take its new setting: ./koma logs front"
 }
 
@@ -288,22 +343,38 @@ finish() {
         # shellcheck disable=SC2181 # in an "if", "set -e" would not hold inside
         [ $? -eq 0 ] || say "koma: not everything could be undone yet: ./koma start tries again" >&2
     fi
+    if [ "$status" -ne 0 ]; then
+        # the files of another version go back, and the page is told
+        [ -z "${HOST_TARGET:-}" ] || (set -e; host_undo)
+        tell_page "$status"
+    fi
+    [ -z "${CERT_WORK:-}" ] || rm -rf "${CERT_WORK:?}"
     rm -rf .lock
     exit "$status"
+}
+
+# The other ./koma that holds the lock, if it is still at work. After a power cut its number
+# may be another program's.
+at_work() {
+    local pid
+    pid=$(cat .lock/pid 2>/dev/null) || return 1
+    # our own number: the script of another version took over
+    [ -n "$pid" ] && [ "$pid" != $$ ] && kill -0 "$pid" 2>/dev/null || return 1
+    [ ! -r "/proc/$pid/cmdline" ] || grep -qzE '(^|/)koma$' "/proc/$pid/cmdline" || return 1
+    printf '%s\n' "$pid"
 }
 
 lock() {
     [ -w . ] || die "you cannot write in $PWD: run this with sudo"
     if ! mkdir .lock 2>/dev/null; then
         local pid
-        pid=$(cat .lock/pid 2>/dev/null || true)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            die "another ./koma is at work (process $pid)"
-        fi
+        # made this very moment: its number is not written yet
+        [ -s .lock/pid ] || sleep 1
+        ! pid=$(at_work) || die "another ./koma is at work (process $pid)"
         rm -rf .lock
         mkdir .lock
     fi
-    echo $$ >.lock/pid
+    echo $$ >.lock/pid || die "cannot write in $PWD: is the disk full? (df -h)"
     trap finish EXIT
     trap 'exit 1' INT TERM HUP
 }
@@ -469,6 +540,10 @@ repair() {
         say "finishing the update of the runner"
         update_others "$(version_now)"
     fi
+    if [ -f standalone.yml ]; then
+        host_sync
+        address_repair
+    fi
 }
 
 # ---------- settings in docker.yml ----------
@@ -589,8 +664,9 @@ listening() {
     command -v ss >/dev/null 2>&1 && [ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]
 }
 
+# $1: the memory in GB this kind of server should have
 check_server() {
-    local docker_version compose_version free memory
+    local docker_version compose_version free memory advised=${1:-16}
     docker_version=$(docker version -f '{{.Server.Version}}')
     [ "${docker_version%%.*}" -ge 28 ] ||
         die "Docker $docker_version is too old: 28 or newer is needed (older ones open ports to the whole network)"
@@ -603,8 +679,8 @@ check_server() {
     [ "$free" -ge 8 ] || die "only $free GB of disk are free here: Koma needs at least 8, better 50"
     [ "$free" -ge 30 ] || say "note: $free GB of disk are free; plan for 50, plus 2 per person who fills their storage"
     if [ -r /proc/meminfo ]; then
-        memory=$(awk '/^MemTotal:/ { print int($2 / 1000000) }' /proc/meminfo)
-        [ "$memory" -ge 15 ] || say "note: this server has $memory GB of memory; 16 are advised, so that people's code runs beside Koma"
+        memory=$(awk '/^MemTotal:/ { print int($2 / 1000000 + 0.5) }' /proc/meminfo)
+        [ "$memory" -ge $((advised - 1)) ] || say "note: this server has $memory GB of memory; $advised are advised, so that people's code runs beside Koma"
     fi
 }
 
@@ -738,6 +814,7 @@ write_client_secret() {
 
 # A new client secret, or the right one after a mistake.
 new_client_secret() {
+    [ ! -f standalone.yml ] || die "a Koma on your own server has no sign-in service and no client secret"
     need_docker
     lock
     version_now >/dev/null
@@ -776,31 +853,23 @@ authority() {
     say "Koma trusts it from its next start. If Koma runs: ./koma update"
 }
 
-setup() {
-    local version url asked=""
-    need_docker
-    lock
-    check_server
-    # a copy from GitHub names its version there
-    if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
-    if [ "${1:-}" = latest ]; then shift; fi
-    # before anything reads which images to ask for
-    if [ -n "${KOMA_IMAGE:-}" ]; then
-        env_set KOMA_IMAGE "$KOMA_IMAGE"
-        env_set KOMA_RUNNER_IMAGE "$(runner_repository)"
-    fi
+# Which version setup installs: the one .env names, the one asked for, else the newest.
+# It is written into .env and set in VERSION.
+choose_version() {
+    local version asked_for=$1
     version=$(env_get KOMA_VERSION)
     # an installation that runs already is not moved by setup
     if [ "$version" = latest ] && [ -n "$(ids web)" ]; then
         pin_version setup
         version=$(env_get KOMA_VERSION)
     fi
-    if [ -n "${1:-}" ] && [ "$1" != "$version" ]; then
+    if [ -n "$asked_for" ] && [ "$asked_for" != "$version" ]; then
         [ -z "$version" ] || [ "$version" = latest ] ||
             [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
-            die "Koma $version is installed: change the version with ./koma update $1"
-        version=$1
+            die "Koma $version is installed: change the version with ./koma update $asked_for"
+        version=$asked_for
     fi
+    [ -z "$OWN" ] || [ -z "$version" ] || [ "$version" = latest ] || need_our_version "$version"
     case $version in
         "" | latest)
             [ -z "$version" ] || [ -z "$(docker volume ls -q -f name='^koma_data$')" ] ||
@@ -814,6 +883,24 @@ setup() {
         *[!A-Za-z0-9._-]*) die "that is no version" ;;
     esac
     env_set KOMA_VERSION "$version"
+    VERSION=$version
+}
+
+setup() {
+    local version url asked=""
+    need_docker
+    lock
+    check_server
+    # a copy from GitHub names its version there
+    if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
+    if [ "${1:-}" = latest ]; then shift; fi
+    # before anything reads which images to ask for
+    if [ -n "${KOMA_IMAGE:-}" ]; then
+        env_set KOMA_IMAGE "$KOMA_IMAGE"
+        env_set KOMA_RUNNER_IMAGE "$(runner_repository)"
+    fi
+    choose_version "${1:-}"
+    version=$VERSION
 
     url=$(setting_get KOMA_PUBLIC_URL)
     if [ -z "$url" ]; then
@@ -866,9 +953,15 @@ setup() {
 }
 
 start() {
-    local version part up=1
     need_docker
     lock
+    STARTING=1
+    start_parts
+    [ ! -f standalone.yml ] || standalone_notes
+}
+
+start_parts() {
+    local version part up=1
     pin_version start
     version=$(version_now)
     fetch_images "$version"
@@ -891,7 +984,11 @@ start() {
     all_healthy postgres $PARTS front || die "Koma did not start (./koma logs)"
     # only when every part was started just now is all of docker.yml and secrets in use
     if [ -n "$none" ]; then fingerprint >.applied || rm -f .applied; fi
-    say "Koma runs: $(setting_get KOMA_PUBLIC_URL)"
+    if [ -f standalone.yml ]; then
+        say "Koma runs: $(kv front/address URL)"
+    else
+        say "Koma runs: $(setting_get KOMA_PUBLIC_URL)"
+    fi
     if has runner; then
         # not waited for: at its first start it downloads the tools
         say "Running code gets ready by itself (the first time: some minutes). ./koma status says how far it is."
@@ -939,6 +1036,7 @@ status() {
     file=$(newest dump)
     say "last backup: ${file:-none yet (./koma backup)}"
     say "disk free here: $(df -Pk . | awk 'NR == 2 { print int($4 / 1048576) }') GB"
+    [ ! -f standalone.yml ] || status_standalone
 }
 
 logs() {
@@ -947,10 +1045,12 @@ logs() {
 }
 
 update() {
-    local version="" pause="" current part old="" id new="" web_old look="" mark
+    local version="" pause="" current part look="" mark
     while [ $# -gt 0 ]; do
         case $1 in
             --pause) pause=1 ;;
+            # started by the server helper: each step goes where the page reads it
+            --from-page) [ -f standalone.yml ] || usage; FROM_PAGE=1 ;;
             -*) usage ;;
             *) [ -z "$version" ] || usage; version=$1 ;;
         esac
@@ -959,6 +1059,16 @@ update() {
     if [ "$version" = latest ]; then version=; fi
     need_docker
     lock
+    if [ -f standalone.yml ]; then
+        if host_pending "$version"; then
+            # the script of this version goes on from the one before
+            HOST_TARGET=$version
+        else
+            [ -z "${FROM_PAGE:-}" ] || [ -z "$version" ] || die "the page takes the newest version only"
+            [ -n "${FROM_PAGE:-}" ] || not_in_koma_terminal
+            page_step checking
+        fi
+    fi
     pin_version update
     current=$(version_now)
     if [ -z "$version" ]; then
@@ -971,8 +1081,11 @@ update() {
         fi
         version=$current
     fi
+    [ ! -f standalone.yml ] || refuse_older "$version"
     fetch_images "$version"
     repair
+    # it may have finished an interrupted update: a version that was named is judged again
+    [ ! -f standalone.yml ] || [ -n "$look" ] || refuse_older "$version"
     current=$(version_now)
     running postgres || die "Koma is not running: ./koma start"
     for part in $PARTS; do
@@ -987,6 +1100,11 @@ update() {
             fetch_images "$version"
         else
             version=$current
+            if [ -n "${FROM_PAGE:-}" ]; then
+                page_step done
+                say "Koma $current is the newest version"
+                return 0
+            fi
             if [ "$NEWEST" = "$current" ]; then
                 say "Koma $current is the newest version"
             else
@@ -999,46 +1117,64 @@ update() {
             say "applying your settings to it"
         fi
     fi
+    if [ -f standalone.yml ]; then
+        host_update "$version" ${pause:+--pause} ${FROM_PAGE:+--from-page}
+    fi
     check_storage "$version" "$current" "$pause"
     check_settings "$version"
     if [ -n "$pause" ]; then
         update_pause "$version" "$current"
     else
+        page_step backup
         say "backing up"
         take_backup || die "the backup failed: nothing was changed"
         say "updating the database"
         KOMA_VERSION=$version dc run --rm -T --no-deps migrate ||
             die "the database was not updated (above), and $current goes on. If it asks for a pause: ./koma update $version --pause"
-        for part in $PARTS; do old="$old $(docker inspect -f '{{.Id}}' "$(ids "$part")")"; done
-        web_old=$(name_of "$(ids web)")
-        front_to "$web_old:8080"
-        UNDO=remove_new
-        say "starting $version beside $current"
-        for part in $PARTS; do
-            KOMA_VERSION=$version dc up -d --no-deps --no-recreate --scale "$part=2" "$part" ||
-                die "$part of $version did not start; $current goes on"
-        done
-        for part in $PARTS; do
-            for id in $(ids "$part"); do
-                case " $old " in *" $(docker inspect -f '{{.Id}}' "$id") "*) ;; *) new="$new $id" ;; esac
-            done
-        done
-        [ "$(echo "$new" | wc -w)" -eq 4 ] || die "the new parts did not all start; $current goes on"
-        for id in $new; do
-            healthy "$id" || {
-                docker logs --tail 30 "$id" >&2 || true
-                die "$version did not become ready (above); $current goes on, nothing to do"
-            }
-        done
-        # from here on the new version stays
-        echo "switch $version $current$old" >"$STATE.new"
-        mv "$STATE.new" "$STATE"
-        UNDO=
-        finish_switch
+        page_step switching
+        swap_parts "$version" "$current"
     fi
     update_others "$version"
     printf '%s\n' "$mark" >.applied
+    if [ -f standalone.yml ]; then
+        host_finish
+        page_step done
+    fi
     say "Koma $version runs."
+}
+
+# The parts of $1 are started beside those that run ($2), and once they are ready people are
+# sent to them. BEFORE_SWITCH, if set, runs just before that.
+swap_parts() {
+    local version=$1 current=$2 part old="" id new="" web_old
+    for part in $PARTS; do old="$old $(docker inspect -f '{{.Id}}' "$(ids "$part")")"; done
+    web_old=$(name_of "$(ids web)")
+    front_to "$web_old:8080"
+    UNDO_BEFORE=$UNDO
+    UNDO=${UNDO:-remove_new}
+    say "starting $version beside $current"
+    for part in $PARTS; do
+        KOMA_VERSION=$version dc up -d --no-deps --no-recreate --scale "$part=2" "$part" ||
+            die "$part of $version did not start; $current goes on"
+    done
+    for part in $PARTS; do
+        for id in $(ids "$part"); do
+            case " $old " in *" $(docker inspect -f '{{.Id}}' "$id") "*) ;; *) new="$new $id" ;; esac
+        done
+    done
+    [ "$(echo "$new" | wc -w)" -eq 4 ] || die "the new parts did not all start; $current goes on"
+    for id in $new; do
+        healthy "$id" || {
+            docker logs --tail 30 "$id" >&2 || true
+            die "$version did not become ready (above); $current goes on, nothing to do"
+        }
+    done
+    [ -z "${BEFORE_SWITCH:-}" ] || "$BEFORE_SWITCH"
+    # from here on the new version stays
+    echo "switch $version $current$old" >"$STATE.new"
+    mv "$STATE.new" "$STATE"
+    UNDO=$UNDO_BEFORE
+    finish_switch
 }
 
 # Files in S3 need every running part to have the settings, and version 1.0.0 has no way to
@@ -1078,8 +1214,10 @@ check_storage() {
 # while it runs, and a copy of the database is kept until the new version is ready.
 update_pause() {
     local version=$1 current=$2 copy
+    page_step backup
     copy="koma_before_$(date +%s)"
-    echo "pause $version $current $copy" >"$STATE"
+    echo "pause $version $current $copy" >"$STATE.new"
+    mv "$STATE.new" "$STATE"
     front_to paused:8080
     UNDO=undo_pause
     say "stopping the parts"
@@ -1124,6 +1262,8 @@ back() {
     local previous
     previous=$(env_get KOMA_PREVIOUS)
     [ -n "$previous" ] || die "there is no version before this one"
+    # one version back is the only way to an older one, on a Koma of your own
+    BACK=1
     update "$previous"
 }
 
@@ -1144,6 +1284,7 @@ in_backups() {
 restore() {
     local dump keys kept before answer version database stamp
     need_docker
+    [ ! -f standalone.yml ] || not_in_koma_terminal
     lock
     version=$(version_now)
     if [ "${1:-}" = --done ]; then
@@ -1200,7 +1341,8 @@ restore() {
             echo "$old"
         fi' keys "$before")
     [ -n "$keys" ] || die "no .keys file in ./backups: a restore needs the newest one"
-    echo "restore $kept" >"$STATE"
+    echo "restore $kept" >"$STATE.new"
+    mv "$STATE.new" "$STATE"
     UNDO=undo_restore
     admin_sql -d postgres -c "ALTER DATABASE koma RENAME TO $kept"
     in_postgres "$version" restore "/backups/$dump" koma "$keys" || die "the restore failed (above)"
@@ -1250,18 +1392,97 @@ person() {
     esac
 }
 
+# What only a Koma on your own server does lives in standalone/.
+load_standalone() {
+    local part
+    # an update that was cut off between its two renames; the new folder is whole by then
+    if [ ! -d standalone ] && [ -d standalone.new ] && [ -w . ]; then mv standalone.new standalone; fi
+    # read by root: only root may have written it
+    if [ "$(id -u)" = 0 ] && [ -f standalone.yml ]; then
+        [ -z "$(find standalone \( -type l -o ! -user root -o -perm /022 \) -print 2>/dev/null)" ] ||
+            die "standalone/ must be root's, no link, and writable by root only"
+    fi
+    for part in common front host address setup; do
+        [ -f "standalone/$part.sh" ] || die "the folder standalone/ with the files of a Koma on your own server is not here"
+        # shellcheck source=/dev/null
+        . "standalone/$part.sh"
+    done
+}
+
 main() {
     cd "$(dirname "$0")"
     [ -f docker.yml ] || die "no docker.yml beside this script"
     local command=${1:-}
     [ $# -eq 0 ] || shift
+    [ ! -f standalone.yml ] && [ ! -f .standalone ] || OWN=1
     case $command in
-        setup) setup "$@" ;;
+        setup) case " $* " in *" --standalone "*) OWN=1 ;; esac ;;
+        login | address | identity | helper | image-check | image-prepare | newest) OWN=1 ;;
+        logs) [ "${1:-}" != helper ] || OWN=1 ;;
+    esac
+    if [ -n "$OWN" ]; then
+        load_standalone
+        # what a web page started tells that page why it did not work, even this early
+        case "$command $*" in
+            "update "*--from-page*) FROM_PAGE=1 PAGE_JOB=update ;;
+            "address try "?*) PAGE_JOB=address PAGE_NAME=$2 ;;
+            "address certificate "?*) [ $# -ne 2 ] || PAGE_JOB=address PAGE_NAME=$2 ;;
+        esac
+        [ -z "$PAGE_JOB" ] || trap 'tell_page $?' EXIT
+        case $command in
+            # these check for themselves: a server where Koma is not set up yet
+            setup | image-check | image-prepare) ;;
+            start | status | logs | update | back | backup | restore | block | unblock | secret | authority | \
+                login | address | identity | helper | newest)
+                if [ -f standalone.yml ]; then
+                    guard
+                    # what starts or fetches Koma
+                    case $command in
+                        status | logs | login | helper) ;;
+                        *) check_images ;;
+                    esac
+                elif [ -f .standalone ] && [ "$command" != logs ]; then
+                    die "setting up this Koma was not finished: sudo ./koma setup --standalone"
+                fi
+                ;;
+        esac
+    fi
+    case $command in
+        setup)
+            if [ -n "$OWN" ]; then setup_standalone "$@"; else setup "$@"; fi
+            ;;
+        login) need_root; login "$@" ;;
+        address)
+            need_root
+            case ${1:-show} in
+                ip | name | http | back | retry) not_in_koma_terminal ;;
+                certificate) [ $# -le 2 ] || not_in_koma_terminal ;;
+            esac
+            address "$@"
+            ;;
+        identity) need_root; need_docker; identity "$@" ;;
+        helper)
+            [ $# -eq 1 ] && [ "$1" = remove ] || usage
+            need_root
+            need_docker
+            remove_helper
+            ;;
+        image-check) [ $# -eq 0 ] || usage; image_check ;;
+        image-prepare) image_prepare "$@" ;;
+        # started by a timer of the helper
+        newest) [ $# -eq 0 ] || usage; need_root; need_docker; newest_check ;;
         secret) new_client_secret ;;
         authority) [ $# -eq 1 ] || usage; authority "$(cd "$OLDPWD" && realpath "$1")" ;;
         start) start ;;
         status) status ;;
-        logs) logs "$@" ;;
+        logs)
+            if [ "${1:-}" = helper ]; then
+                shift
+                [ -f standalone.yml ] || die "this is for a Koma on your own server (./koma setup --standalone)"
+                logs_helper "$@"
+            fi
+            logs "$@"
+            ;;
         update) update "$@" ;;
         back) back ;;
         backup) backup ;;

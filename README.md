@@ -9,8 +9,8 @@ Work with an AI model on your source code, in the browser, on your own server.
 
 ## What you need
 
-1. **A Linux server** (x86-64) with 4 CPUs, 16 GB memory and 50 GB disk, Docker Engine 28 and Compose
-   2.24 or newer.
+1. **A Linux server** (x86-64) with 2 CPUs, 2 GB memory and 40 GB disk, Docker Engine 28 and Compose
+   2.24 or newer. Take more memory if people run big builds on the server.
 2. **A domain name** that points at it, with ports 80 and 443 open. Koma gets its own HTTPS certificate.
 3. **A sign-in service** with OpenID Connect, yours or a product. Make a client with the redirect address
    `https://<your domain>/api/callback`.

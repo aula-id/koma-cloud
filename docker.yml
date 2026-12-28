@@ -47,6 +47,10 @@ x-settings: &settings
   # Known problems in packages are looked up at https://api.osv.dev, a public service run by
   # Google: names and versions of packages are sent there, never code. "off" sends nothing.
   # KOMA_ADVISORY_URL: "off"
+  # The MCP Store in Tools is read from https://koma.run, our service, every quarter of an hour.
+  # Nothing about your install or its people is sent. To have no store and no request at all,
+  # write KOMA_MCP_STORE_URL=off in .env.
+  KOMA_MCP_STORE_URL: ${KOMA_MCP_STORE_URL:-}
   # INTERNET SEARCH in chats, off unless set. Your own OpenSERP server: the words of a search go
   # to it and to the engines it asks, and pages found are read from their sites. A private
   # address is fine here; with firewall.sh also list it in WORK_ALLOW. DOCKER.md, "The settings".

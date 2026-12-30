@@ -1,0 +1,16 @@
+# One terminal for each connection, from the root part alone.
+[Unit]
+Description=Koma server helper: terminals
+
+[Socket]
+ListenStream=/run/koma-helper/root/term.sock
+FileDescriptorName=term
+Accept=yes
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+# three at once; the root part says so to the person
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

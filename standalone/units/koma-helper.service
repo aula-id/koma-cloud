@@ -1,0 +1,33 @@
+# The part that reads what comes from the container. It has no rights at all.
+[Unit]
+Description=Koma server helper
+Wants=koma-helper-root.service
+After=koma-helper-root.service
+
+[Service]
+ExecStart=/usr/local/libexec/koma/koma-helper front
+User=koma-helper
+Group=koma-helper
+Restart=always
+RestartSec=2
+# its socket is here; the folder gives the socket the group of Koma's web part
+ReadWritePaths=/run/koma-helper/web
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

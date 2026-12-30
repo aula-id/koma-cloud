@@ -1,4 +1,4 @@
-# Koma for you, or a small group. Change these four values, then: docker compose up -d
+# Koma for a small group with a sign-in service (only you: docs/standalone.md). Change these four values, then: docker compose up -d
 x-yours:
   address: &address "https://koma.example.com"
   sign-in: &sign-in "https://id.example.com"

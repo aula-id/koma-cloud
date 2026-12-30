@@ -1,0 +1,13 @@
+# Before Docker starts Koma's containers: the id of this server, so that a copy is noticed.
+[Unit]
+Description=Koma: what must be there before Docker starts
+After=systemd-tmpfiles-setup.service local-fs.target cloud-init.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/koma/koma-helper boot id
+
+[Install]
+WantedBy=multi-user.target docker.service

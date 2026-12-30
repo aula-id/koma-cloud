@@ -1,0 +1,40 @@
+# Written by ./koma from standalone/front.caddy: do not edit, the next change writes it anew.
+{
+	admin localhost:2019
+	@default_sni@
+	servers {
+		protocols h1 h2
+	}
+	@https_ports@
+}
+
+(proxy) {
+	reverse_proxy {$KOMA_UPSTREAM:web:8080} {
+		header_up X-Forwarded-For {client_ip}
+		# a reload does not cut live connections; the old web part ends them itself
+		stream_close_delay 10m
+		lb_try_duration 10s
+	}
+}
+
+(koma) {
+	# for Docker on this server, not for others
+	@internal path /healthz /readyz
+	respond @internal 404
+	# asked by ./koma whether the certificate is there, at the first start before Koma runs
+	respond /.well-known/koma/check 204
+	import proxy
+}
+
+(down) {
+	handle_errors {
+		respond "Koma is being updated or is not running. Try again in a moment." {err.status_code}
+	}
+}
+
+# What ./koma looks for in the log: that the owner reached a new address, and signed in there.
+(watched) {
+	log
+	@quiet not path /.well-known/koma/* /api/me /api/standalone/login /api/standalone/login/code
+	log_skip @quiet
+}

@@ -1,0 +1,5 @@
+# Koma's own: it takes the server's password, and nothing from the system's files is
+# included, so that guesses on the web cannot lock anybody out of SSH (pam_faillock), and no
+# account without a password gets in (nullok). The helper times its own answers.
+auth    required pam_unix.so nodelay
+account required pam_unix.so

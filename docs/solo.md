@@ -1,9 +1,10 @@
 # Koma on a small server
 
-For you, or a small group: one file, one command. Code runs in your browser, not on the server, and an
+For a small group with a sign-in service: one file, one command. Only you? Take
+[Koma just for you](standalone.md). Code runs in your browser, not on the server, and an
 update pauses Koma for a few seconds.
 
-You need the same things as in the [README](../README.md#what-you-need).
+You need the same things as in the [README](../README.md#for-a-team).
 
 **Start.** Get the file, and change the four values at its top:
 

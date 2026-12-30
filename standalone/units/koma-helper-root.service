@@ -1,0 +1,18 @@
+# Checks passwords, keeps the unlocks and the guess limits, changes the firewall and the
+# address. It listens on its inner sockets only, never on the network.
+[Unit]
+Description=Koma server helper (root part)
+After=network.target docker.service koma-boot.service
+
+[Service]
+ExecStart=/usr/local/libexec/koma/koma-helper root
+Restart=always
+RestartSec=2
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ReadWritePaths=/var/lib/koma-helper /run
+ReadWritePaths=-/etc/ufw -/var/lib/ufw
+
+[Install]
+WantedBy=multi-user.target

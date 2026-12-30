@@ -1,0 +1,20 @@
+# A partner's image: Koma sets itself up once, at the first start of the server. Its output
+# goes into the journal, so it makes no one-time code.
+[Unit]
+Description=Koma: the first start of this server
+ConditionPathExists=!/var/lib/koma-helper/first-done
+After=docker.service network-online.target cloud-config.service
+Wants=docker.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/koma
+Environment=KOMA_FIRST=1
+ExecStart=/opt/koma/koma setup --standalone --yes
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

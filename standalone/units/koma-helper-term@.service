@@ -1,0 +1,12 @@
+# A normal login of the person, so it is not sandboxed: sudo works in it as over SSH.
+[Unit]
+Description=Koma terminal
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/libexec/koma/koma-helper term
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+KillMode=control-group
+TimeoutStopSec=10

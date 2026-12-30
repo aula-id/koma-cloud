@@ -1,0 +1,15 @@
+# After Docker: the firewall rules of Koma's parts (firewall.sh), which are lost at a
+# reboot, with this server's name servers, the rules kept from the firewall page, and a try
+# of name lookups. It stays when the helper is removed.
+[Unit]
+Description=Koma: the firewall rules of its parts
+After=docker.service koma-boot.service koma-helper-root.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/koma/koma-helper boot rules
+
+[Install]
+WantedBy=multi-user.target docker.service

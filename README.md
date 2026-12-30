@@ -7,7 +7,21 @@ Work with an AI model on your source code, in the browser, on your own server.
 - **Run code safely**, in a sandbox on the server or in your own browser.
 - **Your sign-in, your models, your data.** One Linux server, one database, no telemetry.
 
-## What you need
+## Just for you
+
+A server with Ubuntu or Debian and Docker is enough. You sign in with the server's own password:
+
+```sh
+sudo git clone https://github.com/aula-id/koma-cloud /opt/koma
+cd /opt/koma
+sudo ./koma setup --standalone
+```
+
+**[The guide for one person](docs/standalone.md)** has the rest, in one page.
+
+## For a team
+
+You need:
 
 1. **A Linux server** (x86-64) with 2 CPUs, 2 GB memory and 40 GB disk, Docker Engine 28 and Compose
    2.24 or newer. Take more memory if people run big builds on the server.
@@ -26,7 +40,7 @@ Your sign-in service sends two fields with each sign-in, so each person uses the
 **[Koma sign-in guide (PDF)](docs/koma-sign-in.pdf)** explains all of it: every endpoint with examples,
 three ways to give each person a key, and tests to run.
 
-## Install
+### Install
 
 ```sh
 git clone https://github.com/aula-id/koma-cloud
@@ -37,7 +51,7 @@ sudo ./koma start
 
 Open your domain and sign in. **Keep a copy of `secrets/`:** without it the stored data is lost.
 
-## Every day
+### Every day
 
 ```sh
 sudo ./koma status    # what runs, and what is wrong
@@ -50,7 +64,7 @@ All settings are at the top of [docker.yml](docker.yml).
 
 ## More
 
-- **Just for you, or a small group:** [one file and `docker compose up -d`](docs/solo.md).
+- **A small group with a sign-in service:** [one file and `docker compose up -d`](docs/solo.md).
 - **Want it done for you?** We set up Koma Cloud on your server, with updates and help: https://koma.run
 - **Images:** `ghcr.io/aula-id/koma-cloud` (the program), `koma-code-executor` (runs code in a sandbox)
   and `koma-helper` (only for a Koma that signs in with the server's own password). Each version has its

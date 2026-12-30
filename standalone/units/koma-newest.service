@@ -1,0 +1,10 @@
+# Which version is the newest, checked against our GitHub. Nothing is installed.
+[Unit]
+Description=Koma: look for a newer version
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/koma/koma newest
+TimeoutStartSec=600
